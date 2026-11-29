@@ -3,7 +3,9 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
-use termclaw_core::{api::dispatch, connect::Spec, core::{CliOptions, Core}, platform::HeadlessPlatform};
+#[cfg(unix)]
+use termclaw_core::connect::Spec;
+use termclaw_core::{api::dispatch, core::{CliOptions, Core}, platform::HeadlessPlatform};
 
 fn core() -> (tempfile::TempDir, Arc<Core>) {
     std::env::set_var("TERMCLAW_SECRETS", "plain");
