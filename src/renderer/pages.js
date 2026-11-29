@@ -560,7 +560,7 @@ export function renderMcp(ctx, main) {
       h('p', null, 'Claude Code (HTTP):'),
       h('pre', { class: 'secret' }, `claude mcp add --transport http termclaw ${localUrl} --header "Authorization: Bearer <token>"`),
       h('p', null, 'Clients that only support stdio (e.g. Claude Desktop) via the bridge:'),
-      h('pre', { class: 'secret' }, JSON.stringify({ mcpServers: { termclaw: { command: 'node', args: [S.stdioBridge || 'termclaw-mcp-stdio.js', localUrl], env: { TERMCLAW_MCP_TOKEN: '<token>' } } } }, null, 2))));
+      h('pre', { class: 'secret' }, JSON.stringify({ mcpServers: { termclaw: { command: S.stdioBridge || 'termclaw-mcp-stdio', args: [localUrl], env: { TERMCLAW_MCP_TOKEN: '<token>' } } } }, null, 2))));
   renderTokens();
 }
 

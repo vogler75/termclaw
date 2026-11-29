@@ -1,5 +1,5 @@
 'use strict';
-// Bundles the renderer (xterm.js + UI) and the stdio MCP bridge with esbuild.
+// Bundles the renderer (xterm.js + UI) with esbuild. The Rust app embeds dist/renderer.{js,css}.
 const esbuild = require('esbuild');
 const path = require('path');
 
@@ -18,21 +18,11 @@ async function main() {
     loader: { '.css': 'css' },
     logLevel: 'info',
   };
-  const bridge = {
-    entryPoints: [path.join(root, 'bin/termclaw-mcp-stdio.js')],
-    bundle: true,
-    outfile: path.join(root, 'dist/termclaw-mcp-stdio.js'),
-    platform: 'node',
-    target: 'node18',
-    format: 'cjs',
-    logLevel: 'info',
-  };
   if (watch) {
     const ctx = await esbuild.context(renderer);
     await ctx.watch();
   } else {
     await esbuild.build(renderer);
-    await esbuild.build(bridge);
   }
 }
 main().catch((e) => { console.error(e); process.exit(1); });

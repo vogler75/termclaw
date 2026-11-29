@@ -1,6 +1,6 @@
 'use strict';
 // Takes the README screenshots (docs/screenshots/*.png) from the real app with a demo configuration.
-//   npm run build:renderer && node scripts/screenshots/take.js
+//   npm run build:renderer && (cd termclaw-rs && cargo build -p termclawd) && node scripts/screenshots/take.js
 // Windows: the terminals run PowerShell in this repository.
 // SHOT_DOCKER_WSL=Ubuntu also takes the Docker tab, with demo containers started in that WSL
 // distribution (needs Docker there and the alpine image; the containers are removed afterwards).
@@ -71,13 +71,13 @@ const config = {
   config.settings.skillsDir = skills;
 
   if (DOCKER_WSL) startDemoContainers();
-  const { app, page } = await launch({ config });
+  const t = await launch({ config });
+  const { page } = t;
   await page.setViewportSize({ width: 1440, height: 880 });
   const shot = async (name) => { await sleep(500); await page.screenshot({ path: path.join(OUT, name + '.png') }); console.log('saved', name); };
-  const termclaw = (fn, arg) => app.evaluate(fn, arg);
-  const send = (id, text) => termclaw((_e, a) => globalThis.__termclaw.sessions.get(a.id).send(a.text), { id, text });
-  const open = (pid, opts) => termclaw((_e, a) => globalThis.__termclaw.sessions.open(a.pid, a.opts).info(), { pid, opts });
-  const api = (name, ...a) => page.evaluate(([n, args]) => window.termclaw.call(n, ...args), [name, a]);
+  const send = (id, text) => t.testApi('send', { id, text });
+  const open = (pid, opts) => t.testApi('open', { projectId: pid, opts: opts || {} });
+  const api = (name, ...a) => t.api(name, ...a);
 
   try {
     // Terminals: tests and git log in this repository, plus a demo ACP agent session
@@ -131,7 +131,7 @@ const config = {
     await shot('mcp-server');
 
     // 8) OAuth approval dialog (sign-in started like claude.ai does)
-    const port = config.settings.mcp.port;
+    const port = t.mcpPort;
     const reg = await (await fetch(`http://127.0.0.1:${port}/oauth/register`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ client_name: 'Claude', redirect_uris: ['https://claude.ai/api/mcp/auth_callback'] }) })).json();
     fetch(`http://127.0.0.1:${port}/oauth/authorize?` + new URLSearchParams({ response_type: 'code', client_id: reg.client_id, redirect_uri: 'https://claude.ai/api/mcp/auth_callback', code_challenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM', code_challenge_method: 'S256', scope: 'mcp:read mcp:full' })).catch(() => {});
     await page.waitForSelector('.modal:has-text("MCP sign-in request")');
@@ -157,7 +157,7 @@ const config = {
       await shot('docker');
     }
   } finally {
-    await app.close().catch(() => {});
+    await t.close().catch(() => {});
     if (DOCKER_WSL) removeDemoContainers();
   }
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -75,7 +75,7 @@ The project editor sets the connection (local, SSH, WSL, or a developer host), s
 | OpenCode server | `opencode serve` (locally directly, on SSH/WSL targets inside tmux), reached over its HTTP API; SSH targets via `ssh -L`. |
 | ACP agent | the agent process (`opencode acp`, `copilot --acp`, …) with JSON-RPC over stdin/stdout — locally as a child process, on SSH/WSL through the same connection. |
 
-Authentication uses SSH keys, ssh-agent and your own `~/.ssh/config` (host aliases work as hostnames). Keys are recommended; for machines without them a host (or an SSH project with its own connection) can store a password. It is encrypted with the OS keychain (Electron safeStorage), kept only on this computer and never exported. Terminals get it typed in once at ssh's password prompt; Docker, Monitor, Git, files and port forwards hand it to ssh through an `SSH_ASKPASS` helper (never on the command line), with one attempt per connection. Other password fields are stripped on save and import. Port forwarding per SSH project (local port → remote port) runs as a separate `ssh -N -L …` process while at least one session of the project is running.
+Authentication uses SSH keys, ssh-agent and your own `~/.ssh/config` (host aliases work as hostnames). Keys are recommended; for machines without them a host (or an SSH project with its own connection) can store a password. It is encrypted (AES-256-GCM, key from the OS keychain / DPAPI), kept only on this computer and never exported. Terminals get it typed in once at ssh's password prompt; Docker, Monitor, Git, files and port forwards hand it to ssh through an `SSH_ASKPASS` helper (never on the command line), with one attempt per connection. Other password fields are stripped on save and import. Port forwarding per SSH project (local port → remote port) runs as a separate `ssh -N -L …` process while at least one session of the project is running.
 
 ### X11 forwarding
 
@@ -99,7 +99,7 @@ The **▾** next to the **+** after the tabs also starts a structured agent sess
 
 The chat shows streamed Markdown answers, collapsible **reasoning** blocks, and chronological tool calls with **inline file diffs** and **execution plans / to-dos**. The status bar has the **model** picker, the agent's own options (e.g. *mode*), the **approval level** (*Ask* for every tool call, *Auto-approve reads*, or *Auto-approve all*; auto-answers are logged in the chat), live **token & context usage** (plus cost when reported), and **Login** (opens a terminal with `opencode auth login` or `copilot login`). Slash commands: `/model`, `/compact`, `/new`, `/stop`, `/login`, `/help` plus the agent's own commands, with autocomplete. When the agent asks for permission or asks a structured question, an interactive card appears and the session counts as *waiting*. The conversation and model are restored after a restart (`session/load`).
 
-ACP agents are implemented in `src/main/acp.js`; another built-in agent is one entry in `ACP_AGENTS`. ACP sessions do not run in tmux, so a dropped SSH connection ends the agent process (Reconnect resumes the conversation).
+ACP agents are implemented in `termclaw-rs/crates/termclaw-agent`; another built-in agent is one entry in its agent table. ACP sessions do not run in tmux, so a dropped SSH connection ends the agent process (Reconnect resumes the conversation).
 
 ## Files
 
@@ -194,7 +194,7 @@ Connect Claude Code:
 claude mcp add --transport http termclaw http://127.0.0.1:47900/mcp --header "Authorization: Bearer <token>"
 ```
 
-Clients that only speak stdio use the bridge `dist/termclaw-mcp-stdio.js` (`TERMCLAW_MCP_TOKEN=<token> node dist/termclaw-mcp-stdio.js [url]`).
+Clients that only speak stdio use the bridge binary `termclaw-mcp-stdio` that ships next to the app (`TERMCLAW_MCP_TOKEN=<token> termclaw-mcp-stdio [url]`).
 
 ### OAuth sign-in (claude.ai and other web clients)
 
@@ -224,7 +224,7 @@ In claude.ai: **Customize → Connectors → Add custom connector** with the pub
 
 **APM packages** ([Agent Package Manager](https://github.com/microsoft/apm)): references such as `microsoft/apm-sample-package`, `owner/repo/path#v1.2`, `plugin@marketplace` or a Git URL. Two ways to use one: **Download skills** fetches the package with the app and adds its skills to the library; or select the package in a project, and Deploy installs it with APM on the project machine (uninstalls deselected packages, `--target` set to the agents found). **Agents ▾** also checks for and installs package updates, lists installed packages and installs or updates APM itself.
 
-Codex and Copilot read MCP servers only from the home directory; use the user scope for them. Every agent is one adapter in `src/main/coding-agents/registry.js` on a shared interface (`base.js`); the runner (`deploy.js`) does one read and one write pass over PowerShell or `sh`.
+Codex and Copilot read MCP servers only from the home directory; use the user scope for them. Every agent is one adapter in `termclaw-rs/crates/termclaw-coding-agents` on a shared interface; the runner does one read and one write pass over PowerShell or `sh`.
 
 ## Orchestrators
 
@@ -261,14 +261,18 @@ Under **Hosts** you register your development machines once (name, hostname, por
 
 ## Development
 
+TermClaw is written in Rust (Tauri 2) in [`termclaw-rs/`](termclaw-rs/); the renderer in `src/renderer` is bundled with esbuild and embedded into the app. You need Node.js 22+, a Rust toolchain (stable) and, on Windows, the WebView2 runtime.
+
 ```bash
 npm install
 npm start
 ```
 
-On Windows, `build.bat` does all steps: `build.bat` builds the installer, portable exe and unpacked app, `build.bat dir` only the unpacked app (`win-unpacked`), `build.bat test` runs the unit tests first. On a Mac, `./build-mac.sh` does the same for the dmg, zip and unpacked app (`./build-mac.sh dir`, `./build-mac.sh test`). The output goes to `release/`. Packages for one platform: `npm run dist:win` or `npm run dist:mac` (macOS packages must be built on a Mac).
+`npm start` bundles the renderer and runs the desktop app (`cargo run -p termclaw-app`). `termclawd` is the same app without a window (`termclawd --web --web-port=47901`).
 
-Tests:
+On Windows, `build.bat` does all steps: `build.bat` builds the NSIS installer and the portable exe, `build.bat dir` only the exe, `build.bat test` runs the Rust unit tests first. On a Mac, `./build-mac.sh` builds the .app, dmg and zip (`./build-mac.sh dir`, `./build-mac.sh test`). The output goes to `release/`. `npm run dist:win` / `npm run dist:mac` call these scripts (macOS packages must be built on a Mac).
+
+Tests (renderer tests with `node --test`, then `cargo test --workspace`):
 
 ```bash
 npm test
@@ -278,25 +282,25 @@ npm test
 npm run e2e
 ```
 
-The E2E script drives the real app through Playwright. Environment variables enable additional parts: `TERMCLAW_E2E_SSH=user@host:port` (SSH target with key login and tmux), `TERMCLAW_E2E_WSL=Ubuntu`, `TERMCLAW_E2E_OPENCODE=1` (agent sessions and orchestrators; needs a working OpenCode model), `TERMCLAW_E2E_COPILOT=1`, `TERMCLAW_E2E_APM=1`, `TERMCLAW_E2E_DOCKER=1` (Docker tab against the Docker engine in the WSL distribution; needs the `alpine` image there).
+The E2E script builds `termclawd` and drives its Web UI through Playwright (`npm run test:e2e:packaged` smoke-tests a built binary). Environment variables enable additional parts: `TERMCLAW_E2E_SSH=user@host:port` (SSH target with key login and tmux), `TERMCLAW_E2E_WSL=Ubuntu`, `TERMCLAW_E2E_OPENCODE=1` (agent sessions and orchestrators; needs a working OpenCode model), `TERMCLAW_E2E_COPILOT=1`, `TERMCLAW_E2E_APM=1`, `TERMCLAW_E2E_DOCKER=1` (Docker tab against the Docker engine in the WSL distribution; needs the `alpine` image there).
 
 Screenshots for this README are taken from the real app with a demo setup:
 
 ```bash
-npm run build:renderer && node scripts/screenshots/take.js
+npm run build:renderer && (cd termclaw-rs && cargo build -p termclawd) && node scripts/screenshots/take.js
 ```
 
-The app icon is drawn in `build/icon.svg`; after changing it, render `build/icon.ico` (Windows), `build/icon.png` (macOS) and `src/main/icon.png` (window icon) with:
+The app icon is drawn in `build/icon.svg`. After changing it, export a 1024×1024 PNG and regenerate the app icons in `termclaw-rs/crates/termclaw-app/icons` with:
 
 ```bash
-npx electron scripts/make-icon.js
+cd termclaw-rs/crates/termclaw-app && cargo tauri icon ../../../build/icon.png
 ```
 
-Stack: Electron, xterm.js, node-pty, `@modelcontextprotocol/sdk`, OpenCode (server API), Agent Client Protocol.
+Stack: Rust, Tauri 2, tokio, portable-pty, xterm.js, OpenCode (server API), Agent Client Protocol.
 
 ### Versions and releases
 
-The release number is in [`version.txt`](version.txt). Every build copies it into `package.json`, so the app, the exe file version and the file names use it. To publish a release, edit `version.txt` (e.g. `0.3.0`) and run:
+The release number is in [`version.txt`](version.txt). Every build copies it into `package.json` and `termclaw-rs/Cargo.toml`, so the app, the exe file version and the file names use it. To publish a release, edit `version.txt` (e.g. `0.3.0`) and run:
 
 ```powershell
 .\release.ps1

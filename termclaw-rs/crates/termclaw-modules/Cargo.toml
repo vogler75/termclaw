@@ -1,0 +1,21 @@
+[package]
+name = "termclaw-modules"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+termclaw-core = { path = "../termclaw-core" }
+termclaw-git = { path = "../termclaw-git" }
+termclaw-docker = { path = "../termclaw-docker" }
+termclaw-monitor = { path = "../termclaw-monitor" }
+termclaw-files = { path = "../termclaw-files" }
+termclaw-coding-agents = { path = "../termclaw-coding-agents" }
+termclaw-opencode = { path = "../termclaw-opencode" }
+termclaw-mcp = { path = "../termclaw-mcp" }
+termclaw-hosts = { path = "../termclaw-hosts" }
+termclaw-schedules = { path = "../termclaw-schedules" }
+termclaw-agent = { path = "../termclaw-agent" }
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

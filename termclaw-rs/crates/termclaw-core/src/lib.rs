@@ -1,0 +1,20 @@
+//! GUI-independent TermClaw core.
+pub mod coalesce;
+pub mod images;
+pub mod legacy_secrets;
+pub mod pty;
+pub mod store;
+pub mod terminal;
+pub mod utf8;
+pub mod util;
+pub mod askpass;
+pub mod audit;
+pub mod events;
+pub mod secrets;
+pub mod api;
+pub mod core;
+pub mod platform;
+pub mod connect;
+pub mod proc;
+pub mod sessions;
+pub mod web;

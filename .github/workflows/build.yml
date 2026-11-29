@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15-intel]
+        os: [windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -17,6 +17,10 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: termclaw-rs
       - run: npm ci
       - run: npm test
       # macOS: provide an SSH target (user-level sshd on 127.0.0.1 with key auth), tmux and OpenCode
@@ -48,16 +52,23 @@ jobs:
           ssh -o BatchMode=yes -p 2222 "$USER@127.0.0.1" 'echo ssh-ok; command -v tmux || echo "PATH=$PATH"'
           echo "TERMCLAW_E2E_SSH=$USER@127.0.0.1:2222" >> "$GITHUB_ENV"
           echo "TERMCLAW_E2E_OPENCODE=1" >> "$GITHUB_ENV"
+      # Playwright drives the termclawd Web UI with the runner's preinstalled Chrome.
       - name: E2E (local shell, UI, MCP; macOS also SSH/tmux/OpenCode)
         run: npm run e2e
         env:
           TERMCLAW_E2E_SHOTS: e2e-shots
-      - name: Package
-        run: npx electron-builder --publish never
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-      - name: Start the packaged app on the fresh runner (terminal + MCP)
-        run: node test-e2e/packaged.js
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: build.bat
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: ./build-mac.sh
+      - name: Start the release termclawd on the fresh runner (terminal + MCP + stdio bridge)
+        shell: bash
+        run: |
+          cd termclaw-rs && cargo build --release -p termclawd -p termclaw-mcp-stdio && cd ..
+          node test-e2e/packaged.js termclaw-rs/target/release/termclawd
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -1,0 +1,374 @@
+[
+ {
+  "name": "list_projects",
+  "description": "List configured projects.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {}
+  },
+  "annotations": {
+   "readOnlyHint": true
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "list_sessions",
+  "description": "List running sessions with project, name, kind and status (working | waiting | starting | exited | error). kind \"agent\"/\"acp\" = agent session with structured messages (preferred for delegating work); kind \"terminal\" = text terminal (a plain shell or an agent TUI running in it).",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "project": {
+     "type": "string"
+    }
+   }
+  },
+  "annotations": {
+   "readOnlyHint": true
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "read_output",
+  "description": "Read output of a session: the last N rendered lines, or everything since a marker returned by a previous call. Agent sessions return their latest messages.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "session": {
+     "type": "string",
+     "description": "Session id, name, or \"project/name\""
+    },
+    "project": {
+     "description": "Project name or id (to disambiguate names)",
+     "type": "string"
+    },
+    "lines": {
+     "description": "Number of last lines (default 50)",
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 2000
+    },
+    "since": {
+     "description": "Marker from a previous read_output; returns output since then",
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 9007199254740991
+    }
+   },
+   "required": [
+    "session"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": true
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "wait_until_idle",
+  "description": "Block until the session has status \"waiting\" (agent finished / waiting for input), or until the timeout. Returns the status and the last output lines.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "session": {
+     "type": "string",
+     "description": "Session id, name, or \"project/name\""
+    },
+    "project": {
+     "description": "Project name or id (to disambiguate names)",
+     "type": "string"
+    },
+    "timeout_sec": {
+     "description": "Default 600",
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 3600
+    },
+    "tail_lines": {
+     "description": "Lines of output to include (default 40)",
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 500
+    }
+   },
+   "required": [
+    "session"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": true
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "wait_for_any_idle",
+  "description": "Block until any of the given sessions is \"waiting\" and return which one. Sessions already waiting count immediately unless only_new is true.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "sessions": {
+     "minItems": 1,
+     "type": "array",
+     "items": {
+      "type": "string"
+     },
+     "description": "Session ids, names or \"project/name\""
+    },
+    "timeout_sec": {
+     "type": "integer",
+     "minimum": 1,
+     "maximum": 3600
+    },
+    "only_new": {
+     "description": "Ignore sessions that are already waiting when called",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "sessions"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": true
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "send_to_session",
+  "description": "Send text (a prompt or command) to a session, followed by Enter unless enter=false.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "session": {
+     "type": "string",
+     "description": "Session id, name, or \"project/name\""
+    },
+    "project": {
+     "description": "Project name or id (to disambiguate names)",
+     "type": "string"
+    },
+    "text": {
+     "type": "string",
+     "description": "Text to send"
+    },
+    "enter": {
+     "description": "Press Enter after the text (default true)",
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "session",
+    "text"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "open_session",
+  "description": "Open a new session in a project with its default session configuration. Optional: custom name, start command, kind \"agent\" (OpenCode server API) or \"acp\" (Agent Client Protocol, with acp_agent \"opencode\" or \"copilot\").",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "project": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    },
+    "command": {
+     "type": "string"
+    },
+    "kind": {
+     "type": "string",
+     "enum": [
+      "terminal",
+      "agent",
+      "acp"
+     ]
+    },
+    "acp_agent": {
+     "description": "\"custom\" uses the ACP command configured in the project",
+     "type": "string",
+     "enum": [
+      "opencode",
+      "copilot",
+      "custom"
+     ]
+    },
+    "host": {
+     "description": "Open a terminal on one of the project's further hosts (name or id) instead of its main connection",
+     "type": "string"
+    }
+   },
+   "required": [
+    "project"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "run_command",
+  "description": "Run one of the project's saved commands (by name) in a session.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "session": {
+     "type": "string",
+     "description": "Session id, name, or \"project/name\""
+    },
+    "project": {
+     "description": "Project name or id (to disambiguate names)",
+     "type": "string"
+    },
+    "command": {
+     "type": "string",
+     "description": "Name of the saved command"
+    }
+   },
+   "required": [
+    "session",
+    "command"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "list_hosts",
+  "description": "List developer hosts with reachability and number of running sessions.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {}
+  },
+  "annotations": {
+   "readOnlyHint": true
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "find_free_host",
+  "description": "Find a reachable developer host with the fewest running sessions.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "tag": {
+     "type": "string"
+    }
+   }
+  },
+  "annotations": {
+   "readOnlyHint": true
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "create_directory",
+  "description": "Create a directory inside a host's workspace folder.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "host": {
+     "type": "string",
+     "description": "Host id or name"
+    },
+    "path": {
+     "type": "string",
+     "description": "Path relative to the workspace folder"
+    }
+   },
+   "required": [
+    "host",
+    "path"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ },
+ {
+  "name": "create_project",
+  "description": "Create a project on a developer host (SSH). Optionally opens a first session that runs start_command.",
+  "inputSchema": {
+   "$schema": "http://json-schema.org/draft-07/schema#",
+   "type": "object",
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "host": {
+     "type": "string",
+     "description": "Host id or name"
+    },
+    "directory": {
+     "description": "Directory on the host; default <workspace>/<name>",
+     "type": "string"
+    },
+    "start_command": {
+     "type": "string"
+    },
+    "open": {
+     "description": "Open a session right away (default true)",
+     "type": "boolean"
+    },
+    "kind": {
+     "type": "string",
+     "enum": [
+      "terminal",
+      "agent"
+     ]
+    }
+   },
+   "required": [
+    "name",
+    "host"
+   ]
+  },
+  "annotations": {
+   "readOnlyHint": false
+  },
+  "execution": {
+   "taskSupport": "forbidden"
+  }
+ }
+]

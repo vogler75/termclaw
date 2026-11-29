@@ -1,0 +1,3 @@
+target/
+crates/termclaw-app/binaries/
+crates/termclaw-app/frontend/

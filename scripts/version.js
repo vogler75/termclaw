@@ -1,9 +1,9 @@
 'use strict';
-// The release number lives in version.txt. This script copies it into package.json / package-lock.json,
-// which electron-builder uses for the app version, the exe file version and the artifact names.
+// The release number lives in version.txt. This script copies it into package.json / package-lock.json
+// and into termclaw-rs/Cargo.toml, which the Tauri build uses for the app version and the artifact names.
 //
 //   node scripts/version.js           sync package.json from version.txt (runs before every build)
-//   node scripts/version.js 0.2.0     set a new version (version.txt + package.json + package-lock.json)
+//   node scripts/version.js 0.2.0     set a new version (version.txt + package.json + package-lock.json + Cargo.toml)
 //   node scripts/version.js --check v0.2.0   exit 1 unless the tag matches version.txt (release workflow)
 const fs = require('fs');
 const path = require('path');
@@ -30,9 +30,20 @@ function setJsonVersion(file, v, { lockRoot = false } = {}) {
   return text !== before;
 }
 
+// The Rust build (termclaw-rs) takes its app version from [workspace.package] in Cargo.toml.
+function setCargoVersion(v) {
+  const p = path.join(root, 'termclaw-rs', 'Cargo.toml');
+  if (!fs.existsSync(p)) return false;
+  const before = fs.readFileSync(p, 'utf8');
+  const text = before.replace(/(\[workspace\.package\][^\[]*?\nversion\s*=\s*")[^"]*(")/, `$1${v}$2`);
+  if (text !== before) fs.writeFileSync(p, text);
+  return text !== before;
+}
+
 function sync(v) {
-  const changed = [setJsonVersion('package.json', v), setJsonVersion('package-lock.json', v, { lockRoot: true })];
-  if (changed.some(Boolean)) console.log(`version ${v} written to package.json${changed[1] ? ' and package-lock.json' : ''}`);
+  const changed = [setJsonVersion('package.json', v), setJsonVersion('package-lock.json', v, { lockRoot: true }), setCargoVersion(v)];
+  const files = ['package.json', 'package-lock.json', 'termclaw-rs/Cargo.toml'].filter((_, i) => changed[i]);
+  if (files.length) console.log(`version ${v} written to ${files.join(', ')}`);
 }
 
 const [arg, tag] = process.argv.slice(2);
