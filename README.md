@@ -270,7 +270,7 @@ npm start
 
 `npm start` bundles the renderer and runs the desktop app (`cargo run -p termclaw-app`). `termclawd` is the same app without a window (`termclawd --web --web-port=47901`).
 
-On Windows, `build.bat` does all steps: `build.bat` builds the NSIS installer and the portable exe, `build.bat dir` only the exe, `build.bat test` runs the Rust unit tests first. On a Mac, `./build-mac.sh` builds the .app, dmg and zip (`./build-mac.sh dir`, `./build-mac.sh test`). The output goes to `release/`. `npm run dist:win` / `npm run dist:mac` call these scripts (macOS packages must be built on a Mac).
+On Windows, `build-win.bat` does all steps: `build-win.bat` builds the NSIS installer and the portable exe, `build-win.bat dir` only the exe, `build-win.bat test` runs the Rust unit tests first. On a Mac, `./build-mac.sh` builds the .app, dmg and zip (`./build-mac.sh dir`, `./build-mac.sh test`). The output goes to `release/`. `npm run dist:win` / `npm run dist:mac` call these scripts (macOS packages must be built on a Mac).
 
 Tests (renderer tests with `node --test`, then `cargo test --workspace`):
 

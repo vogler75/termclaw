@@ -3,7 +3,7 @@
 ## CI on GitHub
 
 - Do **not** trigger GitHub Actions (no `gh workflow run`, no re-runs, no re-enabling push/PR triggers).
-- `.github/workflows/build.yml` (Rust build: tests, E2E, `build.bat` / `build-mac.sh`, release-binary smoke test) runs only on manual dispatch (`workflow_dispatch`). The maintainer starts it by hand once the app has reached a stable state.
+- `.github/workflows/build.yml` (Rust build: tests, E2E, `build-win.bat` / `build-mac.sh`, release-binary smoke test) runs only on manual dispatch (`workflow_dispatch`). The maintainer starts it by hand once the app has reached a stable state.
 - `.github/workflows/release.yml` runs when a version tag `v*` is pushed. Only the maintainer creates and pushes version tags; agents never push tags.
 - The version lives in `version.txt`; change it only with `node scripts/version.js <x.y.z>` (also updates `package.json`, `package-lock.json` and `termclaw-rs/Cargo.toml`). `release.ps1` publishes a release and is run by the maintainer only.
 - Verify changes locally instead: `npm test` (renderer tests + `cargo test --workspace`), `cargo clippy --workspace` in `termclaw-rs`, and `npm run e2e` (Playwright drives the `termclawd` Web UI; see README for the optional `TERMCLAW_E2E_SSH`, `TERMCLAW_E2E_WSL` and `TERMCLAW_E2E_OPENCODE` targets).

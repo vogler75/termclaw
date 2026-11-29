@@ -14,7 +14,7 @@
     "test:e2e:packaged": "node test-e2e/packaged.js",
     "set-version": "node scripts/version.js",
     "dist": "./build-mac.sh",
-    "dist:win": "build.bat",
+    "dist:win": "build-win.bat",
     "dist:mac": "./build-mac.sh"
   },
   "dependencies": {

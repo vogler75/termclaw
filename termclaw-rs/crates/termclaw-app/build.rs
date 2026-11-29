@@ -38,7 +38,7 @@ fn main() {
     tauri_build::build()
 }
 
-/// tauri-build insists that `externalBin` exists. build-mac.sh / build.bat put the real
+/// tauri-build insists that `externalBin` exists. build-mac.sh / build-win.bat put the real
 /// release binary there; plain `cargo build` gets a placeholder (the app then reports the bridge
 /// as missing) so development builds do not need a release build first.
 fn ensure_stdio_bridge() {
@@ -59,7 +59,7 @@ fn ensure_stdio_bridge() {
             }
             None => {
                 std::fs::write(&bin, b"").unwrap();
-                println!("cargo:warning=placeholder {} created; package with build-mac.sh / build.bat", bin.display());
+                println!("cargo:warning=placeholder {} created; package with build-mac.sh / build-win.bat", bin.display());
             }
         }
     }
