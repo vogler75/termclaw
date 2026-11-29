@@ -87,7 +87,11 @@ async function pollGitSummaries() {
     try { const r = await call('gitRepos', p.id, false); setGitSummary(p.id, git.summarizeRepos(r.repos)); } catch { gitState.delete(p.id); }
   }
 }
-const extrasAvailable = (p) => (p && p.id !== HOSTS_PROJECT_ID ? EXTRAS.filter((x) => x.on(p)) : []);
+const extrasAvailable = (p) => {
+  if (!p) return [];
+  if (p.id === HOSTS_PROJECT_ID) return EXTRAS.filter((x) => x.key === 'files');
+  return EXTRAS.filter((x) => x.on(p));
+};
 const openToolKeys = (p) => (p && p.layout && Array.isArray(p.layout.openTools) ? p.layout.openTools : []);
 const extrasOn = (p) => {
   const keys = openToolKeys(p);
@@ -98,13 +102,17 @@ function activeExtra(p) {
   const on = extrasOn(p);
   return on.find((x) => x.key === S.active[p.id]) || (!projectSessions(p.id).length ? on[0] : null) || null;
 }
+function saveProjectLayout(pid, patch) {
+  if (pid === HOSTS_PROJECT_ID) S.config.hostLayout = { ...(S.config.hostLayout || {}), ...patch };
+  else { const p = project(pid); if (p) p.layout = { ...(p.layout || {}), ...patch }; }
+  call('setLayout', pid, patch);
+}
 function showExtra(pid, key) {
   const p = project(pid);
-  if (p && pid !== HOSTS_PROJECT_ID) {
+  if (p) {
     const keys = openToolKeys(p);
     const openTools = keys.includes(key) ? keys : [...keys, key];
-    p.layout = { ...(p.layout || {}), openTools, active: 'tool:' + key };
-    call('setLayout', pid, { openTools, active: 'tool:' + key });
+    saveProjectLayout(pid, { openTools, active: 'tool:' + key });
   }
   S.projectId = pid;
   S.view = 'project';
@@ -113,12 +121,6 @@ function showExtra(pid, key) {
 }
 function closeExtra(pid, key) {
   const p = project(pid);
-  if (pid === HOSTS_PROJECT_ID) {
-    if (S.active[pid] === key) delete S.active[pid];
-    render();
-    focusActive();
-    return;
-  }
   if (!p) return;
   const openTools = openToolKeys(p).filter((k) => k !== key);
   const wasActive = S.active[pid] === key;
@@ -131,8 +133,7 @@ function closeExtra(pid, key) {
     else if (nextTool) { S.active[pid] = nextTool.key; nextActive = 'tool:' + nextTool.key; }
     else nextActive = null;
   }
-  p.layout = { ...(p.layout || {}), openTools, active: nextActive };
-  call('setLayout', pid, { openTools, active: nextActive });
+  saveProjectLayout(pid, { openTools, active: nextActive });
   render();
   focusActive();
 }
@@ -354,6 +355,9 @@ function renderSidebar() {
   const sb = clear(document.getElementById('sidebar'));
   const orchRunning = S.orchestrators.filter((o) => o.state !== 'stopped').length;
   const navBtn = (view, ico, label, count, countClass) => h('button', { class: S.view === view ? 'active' : '', onclick: () => showView(view) }, icon(ico), label, count !== undefined ? h('span', { class: 'count' + (countClass ? ' ' + countClass : '') }, count) : null);
+  const hostProj = hostsProject();
+  const hostTools = extrasOn(hostProj);
+  const hostAx = S.view === 'project' && S.projectId === HOSTS_PROJECT_ID ? activeExtra(hostProj) : null;
   const hostSessions = projectSessions(HOSTS_PROJECT_ID);
   const hostsRow = h('div', { class: 'sb-nav-row' },
     h('button', {
@@ -366,21 +370,29 @@ function renderSidebar() {
     navBtn('orch', 'orch', 'Orchestrators', orchRunning || undefined),
     navBtn('sched', 'sched', 'Scheduled', S.schedules.filter((x) => x.enabled).length || undefined),
     hostsRow,
-    hostSessions.length ? h('div', { class: 'host-sessions' }, hostSessions.map((s) => {
-      const isActive = S.view === 'project' && S.projectId === HOSTS_PROJECT_ID && activeSessionId(HOSTS_PROJECT_ID) === s.id;
-      return h('div', {
-        class: 'sess' + (isActive ? ' active' : ''),
-        ...dragProps({ type: 'session', id: s.id, projectId: HOSTS_PROJECT_ID }),
-        title: `${s.name} — ${STATUS_LABEL[s.status] || s.status}${s.shell ? ' · ' + s.shell.label : s.host ? ' · ' + s.host.name : ''}${s.tmux ? ' · tmux' : ''}`,
-        onclick: () => selectSession(s.id),
-        ondblclick: () => renameSession(s.id),
-        oncontextmenu: (e) => { e.preventDefault(); sessionMenu(e, s); },
-      },
-      dot(s.status, { 'data-dot': s.id }),
-      h('span', { class: 'sess-name' }, s.name),
-      s.shell ? h('span', { class: 'badge', title: 'Local shell: ' + s.shell.label }, 'local') : null,
-      s.tmux ? h('span', { class: 'badge', title: 'Running inside tmux' }, 'tmux') : null);
-    })) : null));
+    hostTools.length || hostSessions.length ? h('div', { class: 'host-sessions' },
+      ...hostTools.map((x) => h('div', {
+        class: 'sess dk-sess' + (hostAx === x ? ' active' : ''),
+        title: x.title,
+        onclick: () => showExtra(HOSTS_PROJECT_ID, x.key),
+        onauxclick: (e) => { if (e.button === 1) closeExtra(HOSTS_PROJECT_ID, x.key); },
+        oncontextmenu: (e) => { e.preventDefault(); contextMenu(e.clientX, e.clientY, [{ label: `Close ${x.label}`, action: () => closeExtra(HOSTS_PROJECT_ID, x.key) }]); },
+      }, h('span', { class: 'dk-sess-icon' }, x.glyph(hostProj)), h('span', { class: 'sess-name' }, x.label))),
+      ...hostSessions.map((s) => {
+        const isActive = S.view === 'project' && S.projectId === HOSTS_PROJECT_ID && !hostAx && activeSessionId(HOSTS_PROJECT_ID) === s.id;
+        return h('div', {
+          class: 'sess' + (isActive ? ' active' : ''),
+          ...dragProps({ type: 'session', id: s.id, projectId: HOSTS_PROJECT_ID }),
+          title: `${s.name} — ${STATUS_LABEL[s.status] || s.status}${s.shell ? ' · ' + s.shell.label : s.host ? ' · ' + s.host.name : ''}${s.tmux ? ' · tmux' : ''}`,
+          onclick: () => selectSession(s.id),
+          ondblclick: () => renameSession(s.id),
+          oncontextmenu: (e) => { e.preventDefault(); sessionMenu(e, s); },
+        },
+        dot(s.status, { 'data-dot': s.id }),
+        h('span', { class: 'sess-name' }, s.name),
+        s.shell ? h('span', { class: 'badge', title: 'Local shell: ' + s.shell.label }, 'local') : null,
+        s.tmux ? h('span', { class: 'badge', title: 'Running inside tmux' }, 'tmux') : null);
+      })) : null));
   const collapsible = S.config.projects.filter((p) => projectSessions(p.id).length || extrasOn(p).length);
   const allCollapsed = collapsible.length > 0 && collapsible.every((p) => S.collapsed.has(p.id));
   const toggleAllProjects = () => {
@@ -719,13 +731,14 @@ function renderProject(main) {
   const list = projectSessions(p.id);
   const host = p.hostId ? S.config.hosts.find((x) => x.id === p.hostId) : null;
   const m = mode(p);
-  const openTools = isHosts ? [] : extrasOn(p);
+  const openTools = extrasOn(p);
   const availTools = isHosts ? [] : extrasAvailable(p);
-  const showHostFiles = isHosts && S.active[p.id] === 'files';
-  const ax = showHostFiles ? { key: 'files', mod: files } : (isHosts ? null : activeExtra(p));
+  const ax = activeExtra(p);
   // One bar: the tabs on the left, the project's actions on the right. Without tabs (tiles, no sessions) the project name takes their place.
   const showTabs = (list.length || openTools.length) && !(m === 'tiles' && list.length > 1 && !ax);
   const aid = ax ? null : activeSessionId(p.id);
+  const hostFilesOpen = isHosts && openTools.some((x) => x.key === 'files');
+  const hostFilesActive = isHosts && ax && ax.key === 'files';
   main.appendChild(h('div', { class: 'main-head proj-bar' },
     showTabs ? h('div', { class: 'tabs', onwheel: (e) => { e.currentTarget.scrollLeft += e.deltaY; } },
       openTools.map((x) => h('div', {
@@ -766,19 +779,20 @@ function renderProject(main) {
         'aria-label': x.label,
         onclick: () => {
           if (x.key === 'files') {
+            if (isOpen) { showExtra(p.id, 'files'); return; }
             const sid = activeSessionId(p.id);
-            const s = !isOpen && sid ? S.sessions.get(sid) : null;
+            const s = sid ? S.sessions.get(sid) : null;
             if (s) browseFrom(s); else files.openBrowser(ctx, p.id);
           } else showExtra(p.id, x.key);
         },
       }, x.glyph(p));
     })) : null,
     isHosts ? h('button', {
-      class: showHostFiles ? 'active' : '',
-      title: 'Browse files for the active terminal',
-      disabled: !aid && !showHostFiles,
+      class: hostFilesActive ? 'active' : '',
+      title: hostFilesOpen ? 'Switch to open Files tab' : 'Browse files for the active terminal',
+      disabled: !aid && !hostFilesOpen,
       onclick: () => {
-        if (showHostFiles) closeExtra(p.id, 'files');
+        if (hostFilesOpen) showExtra(p.id, 'files');
         else { const sid = activeSessionId(p.id); const s = sid ? S.sessions.get(sid) : null; if (s) browseFrom(s); }
       },
     }, 'Files') : null,
@@ -997,7 +1011,7 @@ function handleShortcut(e) {
   if (e.shiftKey && e.code === 'KeyG') { if (p) { S.view = 'project'; setMode(p, mode(p) === 'tiles' ? 'tabs' : 'tiles'); } return true; }
   if (e.shiftKey && e.code === 'KeyO') { showView(S.view === 'overview' ? 'project' : 'overview'); return true; }
   if (e.shiftKey && e.code === 'KeyW') {
-    const ax = p && p.id !== HOSTS_PROJECT_ID ? activeExtra(p) : null;
+    const ax = p ? activeExtra(p) : null;
     if (ax) closeExtra(p.id, ax.key);
     else { const id = activeSessionId(); if (id) closeSession(id); }
     return true;

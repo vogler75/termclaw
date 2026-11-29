@@ -213,6 +213,12 @@ export function mount(ctx, el, projectId) {
     loadDir('');
   } else {
     drawAll();
+    requestAnimationFrame(() => {
+      if (!mounted || mounted.projectId !== projectId) return;
+      if (d.listScrollTop) mounted.els.list.scrollTop = d.listScrollTop;
+      const sc = mounted.els.viewBody.querySelector('.files-code-scroll, .files-md-scroll, .files-editor');
+      if (sc && d.viewScrollTop) sc.scrollTop = d.viewScrollTop;
+    });
   }
   if (d.pendingFile) {
     const targetFile = d.pendingFile;
@@ -222,6 +228,14 @@ export function mount(ctx, el, projectId) {
 }
 
 export function unmount() {
+  if (mounted) {
+    const d = pstate(mounted.projectId);
+    if (mounted.els) {
+      d.listScrollTop = mounted.els.list.scrollTop;
+      const sc = mounted.els.viewBody.querySelector('.files-code-scroll, .files-md-scroll, .files-editor');
+      d.viewScrollTop = sc ? sc.scrollTop : 0;
+    }
+  }
   mounted = null;
 }
 

@@ -42,6 +42,7 @@ function pstate(projectId) {
       tab: 'changes', selFile: null, diff: null, diffErr: '', unchecked: new Map(), // repo -> Set of paths
       selCommit: null, commitInfo: null, commitFile: null, commitDiff: null,
       historyFilter: '', amend: false, wrap: loadPref('gitWrap', '0') === '1',
+      summary: '', desc: '', listScrollTop: 0, diffScrollTop: 0,
       pr: null, prAt: 0, prRepoKey: '',
       busy: '',
     };
@@ -62,11 +63,33 @@ export function mount(ctx, el, projectId) {
   mounted = { ctx, projectId, root, els: null, timer: setInterval(poll, POLL_MS) };
   build();
   const d = pstate(projectId);
-  if (!d.repos) scan(false); else { draw(); refresh({ silent: true }); }
+  mounted.els.summary.value = d.summary || '';
+  mounted.els.desc.value = d.desc || '';
+  if (!d.repos) scan(false);
+  else {
+    draw();
+    requestAnimationFrame(() => {
+      if (!mounted || mounted.projectId !== projectId) return;
+      if (d.listScrollTop && mounted.els.list) mounted.els.list.scrollTop = d.listScrollTop;
+      if (d.diffScrollTop && mounted.els.right) {
+        const sc = mounted.els.right.querySelector('.git-diff-scroll') || mounted.els.right;
+        sc.scrollTop = d.diffScrollTop;
+      }
+    });
+    refresh({ silent: true });
+  }
 }
 
 export function unmount() {
   if (!mounted) return;
+  const d = pstate(mounted.projectId);
+  if (mounted.els) {
+    d.summary = mounted.els.summary.value;
+    d.desc = mounted.els.desc.value;
+    d.listScrollTop = mounted.els.list ? mounted.els.list.scrollTop : 0;
+    const sc = mounted.els.right && (mounted.els.right.querySelector('.git-diff-scroll') || mounted.els.right);
+    d.diffScrollTop = sc ? sc.scrollTop : 0;
+  }
   clearInterval(mounted.timer);
   closePopover();
   mounted = null;
@@ -294,7 +317,7 @@ function selectRepo(path) {
   if (d.repo === path) return;
   d.repo = path;
   saveRepo(mounted.projectId, path);
-  Object.assign(d, { state: null, stateErr: '', selFile: null, diff: null, selCommit: null, commitInfo: null, commitFile: null, commitDiff: null, pr: null, prAt: 0, amend: false });
+  Object.assign(d, { state: null, stateErr: '', selFile: null, diff: null, selCommit: null, commitInfo: null, commitFile: null, commitDiff: null, pr: null, prAt: 0, amend: false, summary: '', desc: '' });
   mounted.els.summary.value = '';
   mounted.els.desc.value = '';
   draw();
