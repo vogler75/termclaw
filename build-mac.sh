@@ -43,6 +43,8 @@ if [ "$1" = "dir" ]; then
 else
   BUNDLES=app,dmg
 fi
+# The Tauri CLI checks that frontendDist exists before build.rs generates it.
+mkdir -p crates/termclaw-app/frontend
 ( cd crates/termclaw-app && cargo tauri build --bundles "$BUNDLES" )
 
 OUT=../release
