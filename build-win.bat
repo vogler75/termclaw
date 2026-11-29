@@ -50,10 +50,13 @@ if /i "%~1"=="dir" (
 )
 popd
 
-rem rmdir does not set an error level; a running TermClaw from release\ leaves the folder behind.
-if exist ..\release rmdir /s /q ..\release
-if exist ..\release goto failed
-mkdir ..\release || goto failed
+rem Empty release\ instead of removing it: an Explorer window or a file watcher on the folder
+rem makes rmdir fail. del does not set an error level, so check that nothing is left behind
+rem (a running TermClaw from release\ keeps its exe).
+if not exist ..\release mkdir ..\release || goto failed
+del /f /q ..\release\* >nul 2>nul
+for /d %%d in (..\release\*) do rmdir /s /q "%%d"
+for /f %%x in ('dir /b ..\release') do goto failed
 copy /y target\release\termclaw.exe "..\release\TermClaw %VERSION%.exe" >nul || goto failed
 copy /y target\release\termclaw-mcp-stdio.exe ..\release\termclaw-mcp-stdio.exe >nul || goto failed
 if /i not "%~1"=="dir" (
