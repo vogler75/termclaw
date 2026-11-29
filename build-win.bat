@@ -1,9 +1,9 @@
 @echo off
 rem Builds the Rust/Tauri TermClaw for Windows.
 rem
-rem   build.bat          NSIS installer + bare exe (portable, needs WebView2) in release\
-rem   build.bat dir      only the bare exe, fastest
-rem   build.bat test     run the Rust unit tests, then build everything
+rem   build-win.bat          NSIS installer + bare exe (portable, needs WebView2) in release\
+rem   build-win.bat dir      only the bare exe, fastest
+rem   build-win.bat test     run the Rust unit tests, then build everything
 rem
 setlocal
 cd /d "%~dp0"
@@ -50,12 +50,14 @@ if /i "%~1"=="dir" (
 )
 popd
 
+rem rmdir does not set an error level; a running TermClaw from release\ leaves the folder behind.
 if exist ..\release rmdir /s /q ..\release
-mkdir ..\release
-copy /y target\release\termclaw.exe "..\release\TermClaw %VERSION%.exe" >nul
-copy /y target\release\termclaw-mcp-stdio.exe ..\release\termclaw-mcp-stdio.exe >nul
+if exist ..\release goto failed
+mkdir ..\release || goto failed
+copy /y target\release\termclaw.exe "..\release\TermClaw %VERSION%.exe" >nul || goto failed
+copy /y target\release\termclaw-mcp-stdio.exe ..\release\termclaw-mcp-stdio.exe >nul || goto failed
 if /i not "%~1"=="dir" (
-  for %%f in (target\release\bundle\nsis\*.exe) do copy /y "%%f" "..\release\TermClaw Setup %VERSION%.exe" >nul
+  for %%f in (target\release\bundle\nsis\*.exe) do copy /y "%%f" "..\release\TermClaw Setup %VERSION%.exe" >nul || goto failed
 )
 popd
 

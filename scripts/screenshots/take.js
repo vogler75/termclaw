@@ -42,7 +42,7 @@ const config = {
     {
       id: 'p-termclaw', name: 'termclaw', type: 'local', directory: ROOT, tmux: false, thresholdSec: 3,
       terminals: [{ name: 'tests', command: '' }, { name: 'git', command: '' }],
-      commands: [{ name: 'Unit tests', command: 'npm test' }, { name: 'Git status', command: 'git status -sb' }, { name: 'Build', command: '.\\build.bat dir' }],
+      commands: [{ name: 'Unit tests', command: 'npm test' }, { name: 'Git status', command: 'git status -sb' }, { name: 'Build', command: '.\\build-win.bat dir' }],
       acpCommands: { custom: AGENT },
       agentSetup: { scope: 'project', agents: 'auto', mcp: ['m-gh', 'm-pw'], skills: [], apm: ['a1'] },
     },

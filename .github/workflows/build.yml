@@ -60,7 +60,7 @@ jobs:
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: cmd
-        run: build.bat
+        run: build-win.bat
       - name: Package (macOS)
         if: runner.os == 'macOS'
         run: ./build-mac.sh
