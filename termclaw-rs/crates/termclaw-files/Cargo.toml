@@ -1,0 +1,14 @@
+[package]
+name = "termclaw-files"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+termclaw-core = { path = "../termclaw-core" }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["full"] }
+base64 = "0.22"
+
+[dev-dependencies]
+tempfile = "3"

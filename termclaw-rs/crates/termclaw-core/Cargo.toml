@@ -1,0 +1,39 @@
+[package]
+name = "termclaw-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+portable-pty = "0.9"
+vt100 = "0.18"
+sha2 = "0.10"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+aes-gcm = "0.10"
+pbkdf2 = { version = "0.12", features = ["hmac"] }
+hmac = "0.12"
+sha1 = "0.10"
+base64 = "0.22"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }
+rand = "0.8"
+regex = "1"
+dirs = "5"
+chrono = "0.4"
+hex = "0.4"
+axum = { version = "0.7", features = ["macros"] }
+futures = "0.3"
+async-stream = "0.3"
+subtle = "2"
+tokio-stream = { version = "0.1", features = ["sync"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "2"

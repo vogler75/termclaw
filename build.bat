@@ -1,44 +1,68 @@
 @echo off
-rem Builds TermClaw for Windows.
+rem Builds the Rust/Tauri TermClaw for Windows.
 rem
-rem   build.bat           installer + portable exe + unpacked app (release\)
-rem   build.bat dir       only the unpacked app (release\win-unpacked), fastest
-rem   build.bat test      run the unit tests, then build everything
+rem   build.bat          NSIS installer + bare exe (portable, needs WebView2) in release\
+rem   build.bat dir      only the bare exe, fastest
+rem   build.bat test     run the Rust unit tests, then build everything
 rem
 setlocal
 cd /d "%~dp0"
 
 where npm >nul 2>nul || (echo npm not found. Install Node.js 22 or newer. & exit /b 1)
+where cargo >nul 2>nul || (echo cargo not found. Install Rust from https://rustup.rs & exit /b 1)
+cargo tauri --version >nul 2>nul || (
+  echo Installing the Tauri CLI...
+  cargo install tauri-cli --version "^2" --locked || exit /b 1
+)
 
 if not exist node_modules (
   echo Installing dependencies...
   call npm install || exit /b 1
 )
 
-if /i "%~1"=="test" (
-  echo Running unit tests...
-  call npm test || exit /b 1
-)
-
-rem Version from version.txt into package.json (app, exe file version, artifact names)
+rem Version from version.txt into package.json and termclaw-rs\Cargo.toml
 call node scripts\version.js || exit /b 1
+set /p VERSION=<version.txt
 
-echo Building renderer and MCP bridge...
+echo Building renderer...
 call node scripts\build-renderer.js || exit /b 1
 
-if /i "%~1"=="dir" (
-  echo Packaging unpacked app...
-  call npx electron-builder --win dir || goto failed
-) else (
-  echo Packaging installer, portable exe and unpacked app...
-  call npx electron-builder --win || goto failed
+pushd termclaw-rs
+if /i "%~1"=="test" (
+  echo Running unit tests...
+  cargo test --workspace || goto failed
 )
+
+rem The stdio MCP bridge ships next to the app exe (Tauri externalBin wants a target-triple suffix).
+for /f "tokens=2" %%t in ('rustc -vV ^| findstr /b "host:"') do set TRIPLE=%%t
+cargo build --release -p termclaw-mcp-stdio || goto failed
+if not exist crates\termclaw-app\binaries mkdir crates\termclaw-app\binaries
+copy /y target\release\termclaw-mcp-stdio.exe crates\termclaw-app\binaries\termclaw-mcp-stdio-%TRIPLE%.exe >nul || goto failed
+
+pushd crates\termclaw-app
+if /i "%~1"=="dir" (
+  cargo tauri build --no-bundle || (popd & goto failed)
+) else (
+  cargo tauri build --bundles nsis || (popd & goto failed)
+)
+popd
+
+if exist ..\release rmdir /s /q ..\release
+mkdir ..\release
+copy /y target\release\termclaw.exe "..\release\TermClaw %VERSION%.exe" >nul
+copy /y target\release\termclaw-mcp-stdio.exe ..\release\termclaw-mcp-stdio.exe >nul
+if /i not "%~1"=="dir" (
+  for %%f in (target\release\bundle\nsis\*.exe) do copy /y "%%f" "..\release\TermClaw Setup %VERSION%.exe" >nul
+)
+popd
 
 echo.
 echo Done. Output in %cd%\release
+echo The bare exe is the portable build: it needs the WebView2 runtime (part of Windows 11).
 exit /b 0
 
 :failed
+popd
 echo.
-echo Build failed. If it says "resource busy or locked", close the running app from release\win-unpacked and try again.
+echo Build failed. If a file is locked, close the running TermClaw and try again.
 exit /b 1

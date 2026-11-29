@@ -1,0 +1,20 @@
+[package]
+name = "termclaw-agent"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+termclaw-core = { path = "../termclaw-core" }
+termclaw-opencode = { path = "../termclaw-opencode" }
+termclaw-coding-agents = { path = "../termclaw-coding-agents" }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+regex = "1"
+rand = "0.8"
+base64 = "0.22"
+chrono = "0.4"
+
+[dev-dependencies]
+tempfile = "3"

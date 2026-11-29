@@ -1,7 +1,7 @@
 name: release
 
 # Runs when the maintainer pushes a version tag (v1.2.3) on a commit of main:
-# builds the Windows x64 installer + portable exe and the macOS arm64 dmg + zip, then creates a GitHub release.
+# builds the Rust/Tauri app (Windows x64 installer + portable exe, macOS arm64 dmg + zip), then creates a GitHub release.
 # The tag must match version.txt (release.ps1 sets the version, commits, tags and pushes the tag).
 on:
   push:
@@ -33,10 +33,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            target: --win nsis portable --x64
-          - os: macos-15 # Apple silicon runner
-            target: --mac dmg zip --arm64
+          - os: windows-latest # x64: NSIS installer + portable exe
+          - os: macos-15 # Apple silicon: dmg + zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -44,18 +42,26 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: termclaw-rs
       - run: npm ci
       - run: npm test
-      - run: node scripts/version.js
-      - run: node scripts/build-renderer.js
-      - name: Package
+      # No signing certificate: Windows builds are unsigned, macOS builds are ad-hoc signed
+      # (signingIdentity "-" in tauri.conf.json). The build scripts set the version from version.txt.
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: build.bat
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        run: ./build-mac.sh
+      - name: Start the release termclawd (terminal + MCP + stdio bridge)
         shell: bash
-        # No signing certificate: Windows builds are unsigned, macOS builds are ad-hoc signed.
-        run: npx electron-builder ${{ matrix.target }} --publish never -c.mac.identity=-
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-      - name: Start the packaged app (terminal + MCP)
-        run: node test-e2e/packaged.js
+        run: |
+          cd termclaw-rs && cargo build --release -p termclawd -p termclaw-mcp-stdio && cd ..
+          node test-e2e/packaged.js termclaw-rs/target/release/termclawd
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.os }}
@@ -81,7 +87,7 @@ jobs:
           cat > notes.md <<EOF
           TermClaw ${{ needs.check.outputs.version }}
 
-          - Windows x64: \`TermClaw Setup ${{ needs.check.outputs.version }}.exe\` (installer) or \`TermClaw ${{ needs.check.outputs.version }}.exe\` (portable). Unsigned: SmartScreen asks once (More info → Run anyway).
+          - Windows x64: \`TermClaw Setup ${{ needs.check.outputs.version }}.exe\` (installer) or \`TermClaw ${{ needs.check.outputs.version }}.exe\` (portable). Unsigned: SmartScreen asks once (More info → Run anyway). The portable exe needs the WebView2 runtime (part of current Windows 10/11).
           - macOS Apple silicon: \`.dmg\` or \`.zip\` (arm64). Not notarized: after copying to Applications run \`xattr -dr com.apple.quarantine "/Applications/TermClaw.app"\` once.
           EOF
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "TermClaw ${{ needs.check.outputs.version }}" --notes-file notes.md --generate-notes
