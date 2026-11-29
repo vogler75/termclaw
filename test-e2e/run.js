@@ -10,6 +10,7 @@
 //   TERMCLAW_E2E_SSH=user@host:port   SSH target with key auth and tmux (enables SSH/tmux/forward tests)
 //   TERMCLAW_E2E_WSL=Ubuntu           WSL distribution with tmux (Windows only)
 //   TERMCLAW_E2E_OPENCODE=1           OpenCode agent test (needs a working model)
+//   TERMCLAW_E2E_OPENCODE_MODEL=p/id  model for that test (default: OpenCode's default model)
 //   TERMCLAW_E2E_DOCKER=1             Docker tab smoke test (needs a Docker engine)
 //   TERMCLAW_E2E_APM=1                APM package test
 //   TERMCLAW_E2E_ONLY=regex           run only the steps whose name matches (others are skipped)
@@ -31,6 +32,11 @@ const sshSpec = process.env.TERMCLAW_E2E_SSH ? /^(?:(.+)@)?([^:]+)(?::(\d+))?$/.
 const SSH = sshSpec ? { user: sshSpec[1] || '', hostname: sshSpec[2], port: Number(sshSpec[3] || 22) } : null;
 const WSL = IS_WIN ? process.env.TERMCLAW_E2E_WSL : null;
 const OPENCODE = process.env.TERMCLAW_E2E_OPENCODE === '1';
+const OPENCODE_MODEL = (() => {
+  const v = process.env.TERMCLAW_E2E_OPENCODE_MODEL || '';
+  const i = v.indexOf('/');
+  return i > 0 ? { providerID: v.slice(0, i), id: v.slice(i + 1) } : undefined;
+})();
 const DOCKER = process.env.TERMCLAW_E2E_DOCKER === '1';
 const RUN = 'r' + Date.now().toString(36).slice(-5);
 
@@ -983,7 +989,7 @@ const cfgBase = () => {
 
   // ---------------- OpenCode agent session ----------------
   await step('Agent session (OpenCode): structured prompt / answer / status', async () => {
-    const info = await m.open('p-local', { kind: 'agent', name: 'oc' });
+    const info = await m.open('p-local', { kind: 'agent', name: 'oc', ...(OPENCODE_MODEL ? { model: OPENCODE_MODEL } : {}) });
     ids.agent = info.id;
     await waitFor(async () => (await m.status(ids.agent)) === 'waiting', { msg: 'agent ready', timeout: 60000 });
     await page.click('#sidebar .proj-name:text("lokal")');

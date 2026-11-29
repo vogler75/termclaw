@@ -282,7 +282,7 @@ npm test
 npm run e2e
 ```
 
-The E2E script builds `termclawd` and drives its Web UI through Playwright (`npm run test:e2e:packaged` smoke-tests a built binary). Environment variables enable additional parts: `TERMCLAW_E2E_SSH=user@host:port` (SSH target with key login and tmux), `TERMCLAW_E2E_WSL=Ubuntu`, `TERMCLAW_E2E_OPENCODE=1` (agent sessions and orchestrators; needs a working OpenCode model), `TERMCLAW_E2E_COPILOT=1`, `TERMCLAW_E2E_APM=1`, `TERMCLAW_E2E_DOCKER=1` (Docker tab against the Docker engine in the WSL distribution; needs the `alpine` image there).
+The E2E script builds `termclawd` and drives its Web UI through Playwright (`npm run test:e2e:packaged` smoke-tests a built binary). Environment variables enable additional parts: `TERMCLAW_E2E_SSH=user@host:port` (SSH target with key login and tmux), `TERMCLAW_E2E_WSL=Ubuntu`, `TERMCLAW_E2E_OPENCODE=1` (agent sessions and orchestrators; needs a working OpenCode model, choose one with `TERMCLAW_E2E_OPENCODE_MODEL=provider/model`), `TERMCLAW_E2E_COPILOT=1`, `TERMCLAW_E2E_APM=1`, `TERMCLAW_E2E_DOCKER=1` (Docker tab against the Docker engine in the WSL distribution; needs the `alpine` image there).
 
 Screenshots for this README are taken from the real app with a demo setup:
 
