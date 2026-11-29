@@ -1,7 +1,7 @@
 {
   "name": "termclaw",
   "productName": "TermClaw",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "description": "Manage parallel AI agents across projects and terminals",
   "author": "Andreas Vogler",
   "license": "MIT",
