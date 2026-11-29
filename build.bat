@@ -39,6 +39,9 @@ cargo build --release -p termclaw-mcp-stdio || goto failed
 if not exist crates\termclaw-app\binaries mkdir crates\termclaw-app\binaries
 copy /y target\release\termclaw-mcp-stdio.exe crates\termclaw-app\binaries\termclaw-mcp-stdio-%TRIPLE%.exe >nul || goto failed
 
+rem The Tauri CLI checks that frontendDist exists before build.rs generates it.
+if not exist crates\termclaw-app\frontend mkdir crates\termclaw-app\frontend
+
 pushd crates\termclaw-app
 if /i "%~1"=="dir" (
   cargo tauri build --no-bundle || (popd & goto failed)
