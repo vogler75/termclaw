@@ -36,7 +36,9 @@ sees saved passwords and tokens as missing. To go back:
 - OpenCode 1.18+ changed its API. TermClaw supports the new health check, prompt format and
   `session.next.*` events. These features have no counterpart in the new API and fail or have no
   effect there: skill attachments on prompts, `/command` and `!shell` in the agent input, project
-  instructions, and adding MCP servers to a running agent.
+  instructions, and adding MCP servers to a running agent. The new API of OpenCode 1.18 is not
+  finished upstream: its model list is empty, and after a model switch prompts are stored but never
+  run, so agent sessions only work with OpenCode's own default model.
 - macOS: builds are ad-hoc signed; the keychain may ask again for access to the
   "TermClaw Safe Storage" item after an update.
 
