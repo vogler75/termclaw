@@ -17,7 +17,8 @@ fn node() -> Option<String> {
 
 fn fixture() -> String {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../test/fixtures/fake-acp-agent.js");
-    p.canonicalize().unwrap().to_string_lossy().into_owned()
+    let s = p.canonicalize().unwrap().to_string_lossy().into_owned();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
 }
 
 struct H {
@@ -67,7 +68,7 @@ fn harness(opts: Value) -> Option<H> {
 }
 
 async fn until(mut f: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + Duration::from_secs(20);
     while Instant::now() < end {
         if f() {
             return;
@@ -75,6 +76,21 @@ async fn until(mut f: impl FnMut() -> bool) {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     panic!("timeout");
+}
+
+async fn wait_ready(h: &H) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < end {
+        let st = h.status();
+        if st == "waiting" {
+            return;
+        }
+        if st == "error" {
+            panic!("session failed: {}", h.sess.info());
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    panic!("timeout waiting for ready; status={:?}, info={}", h.status(), h.sess.info());
 }
 
 fn messages(h: &H) -> Vec<Value> {
@@ -92,7 +108,7 @@ fn split_command_keeps_quoted_parts_together() {
 async fn custom_agent_command_line_from_project_no_login_command() {
     let Some(h) = harness(json!({})) else { return };
     assert_eq!(h.acp().agent_def().name, "node");
-    until(|| h.status() == "waiting").await;
+    wait_ready(&h).await;
     h.send("hi").await;
     until(|| h.acp().last_assistant_text() == "Hello from fake/small").await;
     let e = h.acp().login_command().unwrap_err();
@@ -103,7 +119,7 @@ async fn custom_agent_command_line_from_project_no_login_command() {
 #[tokio::test(flavor = "multi_thread")]
 async fn approval_policy_answers_permissions_and_usage_is_summed() {
     let Some(h) = harness(json!({ "approval": "reads" })) else { return };
-    until(|| h.status() == "waiting").await;
+    wait_ready(&h).await;
     h.send("hi").await;
     until(|| h.status() == "waiting" && h.acp().usage()["turns"] == 1).await;
     h.send("hi again").await;
@@ -158,7 +174,7 @@ async fn approval_policy_answers_permissions_and_usage_is_summed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn start_streamed_answer_models_commands_permission_close() {
     let Some(h) = harness(json!({})) else { return };
-    until(|| h.status() == "waiting").await;
+    wait_ready(&h).await;
     assert_eq!(h.acp().acp_session_id().as_deref(), Some("s1"));
 
     h.send("hi").await;
