@@ -409,6 +409,7 @@ export function renderHostsTable(ctx) {
           contextMenu(e.clientX, e.clientY, [
             { label: 'Open terminal', action: () => ctx.openHostSession(host.id) },
             { label: 'Open terminal (tmux)', action: () => ctx.openHostSession(host.id, { tmux: true }) },
+            { label: 'Active tmux sessions…', action: () => ctx.showTmuxSessions({ hostId: host.id }) },
             '-',
             ...(idx > 0 ? [{ label: 'Move up', action: () => call('moveHost', host.id, -1) }] : []),
             ...(idx < S.config.hosts.length - 1 ? [{ label: 'Move down', action: () => call('moveHost', host.id, 1) }] : []),
@@ -430,6 +431,7 @@ export function renderHostsTable(ctx) {
         h('td', null, `${st.appSessions ?? 0} / ${st.remoteTmux ?? '–'}`),
         h('td', null, h('div', { class: 'row' },
           h('button', { class: 'primary', onclick: () => ctx.openHostSession(host.id), title: 'Open plain SSH login shell (right-click row for tmux)' }, 'Terminal'),
+          h('button', { onclick: () => ctx.showTmuxSessions({ hostId: host.id }), title: 'List, attach to, or kill active tmux sessions on this host' }, 'tmux'),
           h('button', { onclick: () => call('checkHostSsh', host.id), title: 'Count tmux sessions via SSH (BatchMode)' }, 'Check SSH'),
           h('button', { onclick: () => quickProject(ctx, host) }, '+ Project'),
           canDrag ? h('button', { class: 'icon', title: 'Move up', disabled: idx === 0, onclick: () => call('moveHost', host.id, -1) }, '↑') : null,

@@ -17,6 +17,7 @@ export const SCHEMES = [
       ...ansi(['#1b1e25', '#f85149', '#3fb950', '#e3b341', '#5b9dff', '#bc8cff', '#39c5cf', '#d7dae0'],
         ['#6b7280', '#ff7b72', '#56d364', '#f2cc60', '#79b8ff', '#d2a8ff', '#56d4dd', '#ffffff']),
     },
+    contrast: 4.5,
   },
   {
     id: 'one-dark', name: 'One Dark',

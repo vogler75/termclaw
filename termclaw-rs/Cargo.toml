@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/termclaw-core", "crates/termclaw-app", "crates/termclaw-git", "crates/termclaw-docker", "crates/termclaw-monitor", "crates/termclaw-files", "crates/termclaw-coding-agents", "crates/termclaw-opencode", "crates/termclaw-mcp", "crates/termclaw-hosts", "crates/termclaw-schedules", "crates/termclaw-agent", "crates/termclaw-mcp-stdio", "crates/termclaw-modules", "crates/termclawd"]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 license = "MIT"
 
