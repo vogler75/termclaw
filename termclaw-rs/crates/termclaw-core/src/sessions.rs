@@ -325,6 +325,8 @@ pub struct TerminalSession {
     host_id: String,
     /// Per-session tmux override.
     tmux: Option<bool>,
+    /// Explicit tmux session name override (e.g. attaching to an existing tmux session).
+    custom_tmux_name: String,
     t: Mutex<TermState>,
 }
 
@@ -335,6 +337,7 @@ impl TerminalSession {
             .filter(|v| v.get("id").is_some_and(Value::is_string))
             .map(|v| json!({ "id": s(v, "id"), "dir": s(v, "dir") }));
         let host_id = if shell.is_none() { s(opts, "hostId").to_string() } else { String::new() };
+        let custom_tmux_name = if shell.is_none() { s(opts, "tmuxName").to_string() } else { String::new() };
         let cols = util::js_number(get(opts, "cols")).filter(|n| *n > 0.0).unwrap_or(120.0) as u16;
         let rows = util::js_number(get(opts, "rows")).filter(|n| *n > 0.0).unwrap_or(30.0) as u16;
         Arc::new_cyclic(|me| TerminalSession {
@@ -343,6 +346,7 @@ impl TerminalSession {
             shell,
             host_id,
             tmux: get(opts, "tmux").as_bool(),
+            custom_tmux_name,
             t: Mutex::new(TermState {
                 cols,
                 rows,
@@ -405,7 +409,13 @@ impl TerminalSession {
             let st = self.base.state();
             (st.name.clone(), st.command.clone())
         };
-        let session = json!({ "id": self.base.id, "name": name, "command": command, "shell": self.shell.clone().unwrap_or(Value::Null) });
+        let session = json!({
+            "id": self.base.id,
+            "name": name,
+            "command": command,
+            "shell": self.shell.clone().unwrap_or(Value::Null),
+            "tmuxName": self.custom_tmux_name,
+        });
         let spec = match connect::build_spawn(&project, host.as_ref(), &session) {
             Ok(s) => s,
             Err(e) => return self.fail(&e),
@@ -679,6 +689,9 @@ impl Session for TerminalSession {
         if let Some(t) = self.tmux {
             m.insert("tmux".into(), json!(t));
         }
+        if !self.custom_tmux_name.is_empty() {
+            m.insert("tmuxName".into(), json!(self.custom_tmux_name));
+        }
         Value::Object(m)
     }
 
@@ -686,6 +699,9 @@ impl Session for TerminalSession {
         let mut i = self.base.info();
         if let Some(t) = self.tmux {
             i["tmux"] = json!(t);
+        }
+        if let Some(tn) = self.tmux_name() {
+            i["tmuxName"] = json!(tn);
         }
         if let Some(sh) = &self.shell {
             i["shell"] = util::spread(sh, &json!({ "label": connect::local_shell_label(s(sh, "id")) }));
@@ -1149,6 +1165,51 @@ fn sess_or(core: &Core, id: &str, err: &str) -> Result<SessionRef, String> {
     manager(core).get(id).ok_or_else(|| err.to_string())
 }
 
+/// Machine identity key for matching open TermClaw sessions against listed tmux sessions.
+fn target_key(project: &Value, host: Option<&Value>) -> String {
+    let ptype = s(project, "type");
+    if ptype == "ssh" || (ptype.is_empty() && host.is_some()) {
+        let t = connect::resolve_target(project, host);
+        return format!("ssh:{}:{}", t.hostname.to_lowercase(), util::js_string(&t.port));
+    }
+    if ptype == "wsl" {
+        return format!("wsl:{}", s(project, "wslDistro").to_lowercase());
+    }
+    "local".into()
+}
+
+/// Resolves a tmux API target ref (`{ projectId?, hostId? }` or plain `projectId` string)
+/// into `(project, host, display_label, project_for_prefix)`.
+fn resolve_tmux_ref(core: &Core, arg: &Value) -> Result<(Value, Option<Value>, String, Option<Value>), String> {
+    let (project_id, host_id) = match arg {
+        Value::String(pid) => (pid.clone(), String::new()),
+        Value::Object(_) => (s(arg, "projectId").to_string(), s(arg, "hostId").to_string()),
+        _ => (String::new(), String::new()),
+    };
+    let st = core.store();
+    if !host_id.is_empty() {
+        let host = st.get_host(&host_id).cloned().ok_or_else(|| format!("Unknown host {host_id}"))?;
+        let label = s(&host, "name").to_string();
+        let proj = json!({ "type": "ssh", "hostId": host_id, "keepAlive": false });
+        return Ok((proj, Some(host), label, None));
+    }
+    let project = st.get_session_project(&project_id).ok_or_else(|| format!("Unknown project {project_id}"))?;
+    let hid = s(&project, "hostId").to_string();
+    let host = if hid.is_empty() { None } else { st.get_host(&hid).cloned() };
+    let label = if let Some(h) = &host {
+        format!("{} ({})", s(&project, "name"), s(h, "name"))
+    } else if s(&project, "type") == "ssh" {
+        format!("{} ({})", s(&project, "name"), s(&project, "host"))
+    } else if s(&project, "type") == "wsl" {
+        let d = s(&project, "wslDistro");
+        if d.is_empty() { format!("{} (WSL)", s(&project, "name")) } else { format!("{} (WSL: {d})", s(&project, "name")) }
+    } else {
+        format!("{} (local)", s(&project, "name"))
+    };
+    let prefix_proj = if project_id == HOSTS_PROJECT_ID { None } else { Some(project.clone()) };
+    Ok((project, host, label, prefix_proj))
+}
+
 /// Runs an agent capability; `missing` is the result when the session lacks it.
 async fn agent_op(core: Arc<Core>, a: Args, method: &'static str, missing: Result<Value, String>) -> ApiResult {
     let Some(sess) = manager(&core).get(&a.str(0)) else { return missing };
@@ -1254,6 +1315,80 @@ pub fn register(core: &Arc<Core>, r: &mut Registry) {
     r.sync("moveSession", |c, a| {
         manager(c).move_session(c, &a.str(0), a.i64(1))?;
         api::ok()
+    });
+    r.r#async("tmuxList", |c, a| async move {
+        let (project, host, label, prefix_proj) = resolve_tmux_ref(&c, a.get(0))?;
+        let Some(spec) = connect::build_tmux_list(&project, host.as_ref())? else {
+            return Ok(json!({ "supported": false, "available": false, "target": label, "sessions": [] }));
+        };
+        let out = crate::proc::run(&spec, None, 15_000).await;
+        if !out.ok() {
+            return Err(format!("Could not list tmux sessions: {}", out.message()));
+        }
+        let (available, mut list) = connect::parse_tmux_list(&out.out, prefix_proj.as_ref());
+        let want_key = target_key(&project, host.as_ref());
+        let mut open_by_tmux: HashMap<String, (String, String, String, String)> = HashMap::new();
+        for sess in manager(&c).list(None) {
+            let Some(ts) = sess.as_any().downcast_ref::<TerminalSession>() else { continue };
+            let Some(tn) = ts.tmux_name() else { continue };
+            if let Ok((sp, sh)) = ts.target() {
+                if target_key(&sp, sh.as_ref()) == want_key {
+                    let info = ts.info();
+                    open_by_tmux.insert(
+                        tn,
+                        (
+                            ts.base.id.clone(),
+                            s(&info, "name").to_string(),
+                            s(&info, "project").to_string(),
+                            s(&info, "status").to_string(),
+                        ),
+                    );
+                }
+            }
+        }
+        for item in &mut list {
+            let name = s(item, "name").to_string();
+            if let Some((sid, sname, proj, status)) = open_by_tmux.get(&name) {
+                item["openSessionId"] = json!(sid);
+                item["openSessionName"] = json!(sname);
+                item["openSessionProject"] = json!(proj);
+                item["openSessionStatus"] = json!(status);
+            }
+        }
+        list.sort_by(|a, b| {
+            let rank = |v: &Value| -> u8 {
+                let belongs = truthy(get(v, "belongsToProject"));
+                let open = !get(v, "openSessionId").is_null();
+                let oc = truthy(get(v, "opencode"));
+                if belongs && !open {
+                    0
+                } else if belongs {
+                    1
+                } else if !oc {
+                    2
+                } else {
+                    3
+                }
+            };
+            rank(a).cmp(&rank(b)).then_with(|| s(a, "name").cmp(s(b, "name")))
+        });
+        Ok(json!({ "supported": true, "available": available, "target": label, "sessions": list }))
+    });
+    r.r#async("tmuxKill", |c, a| async move {
+        let name = a.str(1);
+        if name.trim().is_empty() {
+            return Err("tmux session name is missing".into());
+        }
+        let (project, host, label, _) = resolve_tmux_ref(&c, a.get(0))?;
+        let Some(spec) = connect::build_tmux_kill(&project, host.as_ref(), &name)? else {
+            return Err("tmux is not supported on this target".into());
+        };
+        let out = crate::proc::run(&spec, None, 15_000).await;
+        if !out.ok() {
+            return Err(format!("Could not kill tmux session: {}", out.message()));
+        }
+        c.audit.add(json!({ "source": "app", "action": "tmux.kill", "detail": format!("{label}: {name}") }));
+        Ok(json!({ "ok": true }))
     });
 
     r.r#async("agentSend", |c, a| async move {

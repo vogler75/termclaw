@@ -77,10 +77,69 @@ fn slug(s: &str, keep: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
+/// Prefix for all tmux sessions belonging to a project (`termclaw-<slug>-`).
+pub fn tmux_prefix(project: &Value) -> String {
+    let f = |v: &str| Some(slug(v, "_-")).filter(|x| !x.is_empty()).unwrap_or_else(|| "x".into());
+    format!("termclaw-{}-", f(&util::js_string(get(project, "name")).replace("null", "")))
+}
+
 /// tmux session names may not contain '.' or ':'.
 pub fn tmux_name(project: &Value, session_name: &str) -> String {
     let f = |v: &str| Some(slug(v, "_-")).filter(|x| !x.is_empty()).unwrap_or_else(|| "x".into());
-    format!("termclaw-{}-{}", f(&util::js_string(get(project, "name")).replace("null", "")), f(session_name))
+    format!("{}{}", tmux_prefix(project), f(session_name))
+}
+
+/// Lists active tmux sessions as tab-separated lines:
+/// name \t windows \t attached \t created \t activity \t command \t path
+pub const TMUX_LIST_SCRIPT: &str = "PATH=\"$PATH:/opt/homebrew/bin:/usr/local/bin\"; if ! command -v tmux >/dev/null 2>&1; then printf '__NO_TMUX__\\n'; exit 0; fi; tmux list-sessions -F '#{session_name}\t#{session_windows}\t#{session_attached}\t#{session_created}\t#{session_activity}\t#{pane_current_command}\t#{pane_current_path}' 2>/dev/null || true";
+
+/// Parses the output of [`TMUX_LIST_SCRIPT`] into `(tmux_available, sessions)`.
+pub fn parse_tmux_list(output: &str, project: Option<&Value>) -> (bool, Vec<Value>) {
+    let lines: Vec<&str> = output.lines().map(|l| l.trim_end_matches('\r')).filter(|l| !l.trim().is_empty()).collect();
+    if lines.iter().any(|l| l.trim() == "__NO_TMUX__") {
+        return (false, vec![]);
+    }
+    let prefix = project.filter(|p| !s(p, "name").is_empty()).map(tmux_prefix).unwrap_or_default();
+    let legacy_prefix = prefix.strip_prefix("termclaw-").map(|r| format!("atm-{r}")).unwrap_or_default();
+    let mut sessions = vec![];
+    for line in lines {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 3 || parts[0].is_empty() {
+            continue;
+        }
+        let name = parts[0];
+        let termclaw = name.starts_with("termclaw-") || name.starts_with("atm-");
+        let opencode = termclaw && name.ends_with("-oc");
+        let (belongs_to_project, session_name) = if !prefix.is_empty() && !opencode {
+            if let Some(rest) = name.strip_prefix(&prefix) {
+                (true, Some(rest).filter(|r| !r.is_empty()))
+            } else if !legacy_prefix.is_empty() {
+                if let Some(rest) = name.strip_prefix(&legacy_prefix) {
+                    (true, Some(rest).filter(|r| !r.is_empty()))
+                } else {
+                    (false, None)
+                }
+            } else {
+                (false, None)
+            }
+        } else {
+            (false, None)
+        };
+        sessions.push(json!({
+            "name": name,
+            "windows": parts.get(1).and_then(|v| v.parse::<u64>().ok()).unwrap_or(1),
+            "attached": parts.get(2).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0),
+            "createdAt": parts.get(3).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) * 1000,
+            "activityAt": parts.get(4).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) * 1000,
+            "command": parts.get(5).copied().unwrap_or(""),
+            "path": parts.get(6).copied().unwrap_or(""),
+            "termclaw": termclaw,
+            "opencode": opencode,
+            "belongsToProject": belongs_to_project,
+            "sessionName": session_name,
+        }));
+    }
+    (true, sessions)
 }
 
 /// Directory for use inside a POSIX shell: keep a leading ~ unquoted so it expands.
@@ -464,7 +523,8 @@ pub fn build_spawn(project: &Value, host: Option<&Value>, session: &Value) -> Re
         return build_local_shell(sh, &command);
     }
     let use_tmux = truthy(get(project, "tmux"));
-    let name = tmux_name(project, s(session, "name"));
+    let custom_tmux = s(session, "tmuxName");
+    let name = if !custom_tmux.is_empty() { custom_tmux.to_string() } else { tmux_name(project, s(session, "name")) };
     let dir = project_dir(project, host);
     let ptype = s(project, "type");
 
@@ -554,12 +614,24 @@ pub fn build_spawn(project: &Value, host: Option<&Value>, session: &Value) -> Re
     Ok(Spec { file: shell, args: vec!["-l".into()], cwd: Some(cwd), post_start: command, ..Default::default() })
 }
 
+/// Command that lists active tmux sessions on the target, or None if tmux is unsupported there.
+pub fn build_tmux_list(project: &Value, host: Option<&Value>) -> Result<Option<Spec>, String> {
+    if windows_target(project) {
+        return Ok(None);
+    }
+    let ptype = s(project, "type");
+    if (ptype.is_empty() || ptype == "local") && host.is_none() && IS_WIN {
+        return Ok(None);
+    }
+    build_remote_exec(project, host, TMUX_LIST_SCRIPT).map(Some)
+}
+
 /// Command that kills a tmux session on the target.
 pub fn build_tmux_kill(project: &Value, host: Option<&Value>, name: &str) -> Result<Option<Spec>, String> {
     if windows_target(project) {
         return Ok(None);
     }
-    let script = format!("tmux kill-session -t {} 2>/dev/null; true", shq(&format!("={name}")));
+    let script = format!("PATH=\"$PATH:/opt/homebrew/bin:/usr/local/bin\"; tmux kill-session -t {} 2>/dev/null; true", shq(&format!("={name}")));
     match s(project, "type") {
         "ssh" => {
             let t = resolve_target(project, host);
@@ -682,5 +754,53 @@ mod tests {
         let raw = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
         let u: Vec<u16> = raw.chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
         assert_eq!(String::from_utf16(&u).unwrap(), "Set-Location -LiteralPath (Join-Path $HOME 'x') -ErrorAction Continue");
+    }
+
+    #[test]
+    fn tmux_list_parsing_and_custom_attach() {
+        let p = json!({ "name": "My Proj", "type": "ssh", "host": "h", "tmux": true });
+        assert_eq!(tmux_prefix(&p), "termclaw-my-proj-");
+
+        let (avail, none) = parse_tmux_list("__NO_TMUX__\n", Some(&p));
+        assert!(!avail);
+        assert!(none.is_empty());
+
+        let sample = [
+            "termclaw-my-proj-shell-1\t2\t0\t1700000000\t1700000500\tzsh\t/home/me/proj",
+            "atm-my-proj-old\t1\t0\t1700000000\t1700000400\tbash\t/tmp",
+            "termclaw-my-proj-agent-oc\t1\t0\t1700000000\t1700000300\topencode\t/home/me/proj",
+            "manual-dev\t3\t1\t1700000000\t1700000600\tvim\t/srv/app",
+        ]
+        .join("\n");
+        let (avail, list) = parse_tmux_list(&sample, Some(&p));
+        assert!(avail);
+        assert_eq!(list.len(), 4);
+        assert_eq!(list[0]["name"], json!("termclaw-my-proj-shell-1"));
+        assert_eq!(list[0]["belongsToProject"], json!(true));
+        assert_eq!(list[0]["sessionName"], json!("shell-1"));
+        assert_eq!(list[0]["windows"], json!(2));
+        assert_eq!(list[0]["attached"], json!(0));
+        assert_eq!(list[0]["command"], json!("zsh"));
+        assert_eq!(list[0]["path"], json!("/home/me/proj"));
+        // Legacy atm- prefix matches the project too
+        assert_eq!(list[1]["belongsToProject"], json!(true));
+        assert_eq!(list[1]["sessionName"], json!("old"));
+        // OpenCode background server tmux session is tagged separately
+        assert_eq!(list[2]["opencode"], json!(true));
+        assert_eq!(list[2]["belongsToProject"], json!(false));
+        // Non-termclaw session
+        assert_eq!(list[3]["termclaw"], json!(false));
+        assert_eq!(list[3]["belongsToProject"], json!(false));
+        assert_eq!(list[3]["attached"], json!(1));
+
+        // build_tmux_list returns None on remote Windows
+        assert!(build_tmux_list(&json!({ "type": "ssh", "remoteOs": "windows", "host": "w" }), None).unwrap().is_none());
+        let spec = build_tmux_list(&p, None).unwrap().unwrap();
+        assert_eq!(spec.file, "ssh");
+
+        // build_spawn honors explicit custom tmuxName override
+        let sp = build_spawn(&p, None, &json!({ "id": "s1", "name": "manual-dev", "tmuxName": "manual-dev" })).unwrap();
+        assert_eq!(sp.tmux_name.as_deref(), Some("manual-dev"));
+        assert!(sp.args.last().unwrap().contains("attach-session -t '=manual-dev'"));
     }
 }

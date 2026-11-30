@@ -556,12 +556,158 @@ function dragProps(item) {
   };
 }
 
+function canUseTmux(p) {
+  if (!p || p.id === HOSTS_PROJECT_ID) return false;
+  if (p.type === 'ssh' && p.remoteOs === 'windows') return false;
+  if (p.type === 'local' && S.platform === 'win32') return false;
+  return true;
+}
+
+// Modal showing active tmux sessions on a project's machine or a developer host:
+// lets the user see detached sessions (e.g. from closed tabs), attach to any of them, or kill stale ones.
+async function showTmuxSessions(ref) {
+  const isHost = !!(ref && ref.hostId && !ref.projectId);
+  const p = ref && ref.projectId ? project(ref.projectId) : null;
+  const hostObj = isHost ? (S.config.hosts || []).find((x) => x.id === ref.hostId) : null;
+  const titleName = isHost ? (hostObj ? hostObj.name : 'Host') : (p ? p.name : 'Project');
+  const body = h('div', { class: 'tmux-modal' });
+  const refreshBtn = h('button', { onclick: () => load() }, 'Refresh');
+  const killDetachedBtn = h('button', { class: 'danger', style: { display: 'none' } }, 'Kill detached');
+  let detachedProject = [];
+  let dlg = null;
+
+  killDetachedBtn.onclick = async () => {
+    if (!detachedProject.length) return;
+    const names = detachedProject.map((x) => x.name).join(', ');
+    if (!(await confirmDialog('Kill detached tmux sessions', `Kill ${detachedProject.length} detached tmux session${detachedProject.length === 1 ? '' : 's'} for “${titleName}”? (${names})`, 'Kill all'))) return;
+    killDetachedBtn.disabled = true;
+    try {
+      for (const t of detachedProject) await call('tmuxKill', ref, t.name);
+      toast(`Killed ${detachedProject.length} tmux session${detachedProject.length === 1 ? '' : 's'}`);
+    } catch (e) {
+      toast(e.message || String(e), { error: true, ms: 6000 });
+    }
+    killDetachedBtn.disabled = false;
+    load();
+  };
+
+  async function load() {
+    clear(body);
+    refreshBtn.disabled = true;
+    killDetachedBtn.style.display = 'none';
+    detachedProject = [];
+    body.appendChild(h('div', { class: 'muted', style: { padding: '12px 0' } }, 'Checking active tmux sessions…'));
+    let res;
+    try {
+      res = await call('tmuxList', ref);
+    } catch (e) {
+      clear(body);
+      body.appendChild(h('div', { class: 'bad', style: { padding: '8px 0' } }, e.message || String(e)));
+      refreshBtn.disabled = false;
+      return;
+    }
+    refreshBtn.disabled = false;
+    clear(body);
+    if (!res.supported) {
+      body.appendChild(h('div', { class: 'muted', style: { padding: '8px 0' } }, 'tmux is not supported on this target (needs Linux or macOS).'));
+      return;
+    }
+    if (!res.available) {
+      body.appendChild(h('div', { class: 'muted', style: { padding: '8px 0' } }, `tmux is not installed on ${res.target || titleName}.`));
+      return;
+    }
+    const list = res.sessions || [];
+    detachedProject = list.filter((t) => t.belongsToProject && !t.openSessionId);
+    if (detachedProject.length) {
+      killDetachedBtn.textContent = `Kill detached (${detachedProject.length})`;
+      killDetachedBtn.style.display = '';
+    }
+    const summary = h('div', { class: 'tmux-summary' },
+      h('span', { class: 'muted' }, `${res.target || titleName} · ${list.length} active tmux session${list.length === 1 ? '' : 's'}`),
+      detachedProject.length
+        ? h('div', { class: 'tmux-hint warn' }, `${detachedProject.length} detached session${detachedProject.length === 1 ? '' : 's'} for this project — opening a new tab with the same name will re-attach to it.`)
+        : null);
+    body.appendChild(summary);
+
+    if (!list.length) {
+      body.appendChild(h('div', { class: 'muted', style: { padding: '14px 0' } }, 'No active tmux sessions on this machine.'));
+      return;
+    }
+
+    const badgeFor = (t) => {
+      if (t.openSessionId) {
+        const sameProj = p && t.openSessionProject === p.name;
+        const lbl = sameProj ? `Open: ${t.openSessionName}` : `Open: ${t.openSessionProject} / ${t.openSessionName}`;
+        return h('span', { class: 'tmux-pill open', title: `Open in TermClaw (${t.openSessionStatus})` }, lbl);
+      }
+      if (t.belongsToProject) return h('span', { class: 'tmux-pill detached-proj', title: 'Detached tmux session belonging to this project' }, 'Detached · this project');
+      if (t.opencode) return h('span', { class: 'tmux-pill muted-pill', title: 'Background OpenCode server managed by TermClaw' }, 'OpenCode server');
+      if (t.attached > 0) return h('span', { class: 'tmux-pill muted-pill' }, `Attached (${t.attached})`);
+      return h('span', { class: 'tmux-pill' }, 'Detached');
+    };
+
+    body.appendChild(h('table', { class: 'list tmux-table' },
+      h('tr', null, ['Session', 'Command & Directory', 'Activity', ''].map((x) => h('th', null, x))),
+      list.map((t) => {
+        const attach = async () => {
+          if (dlg) dlg.close();
+          if (isHost) {
+            await openHostSession(ref.hostId, { name: t.name, tmux: true, tmuxName: t.name });
+          } else if (p) {
+            const name = t.belongsToProject && t.sessionName ? t.sessionName : t.name;
+            await openSession(p.id, { name, tmux: true, tmuxName: t.name });
+          }
+        };
+        const focus = () => {
+          if (dlg) dlg.close();
+          selectSession(t.openSessionId);
+        };
+        const kill = async () => {
+          if (!(await confirmDialog('Kill tmux session', `Kill tmux session “${t.name}”? Any process running inside it will be terminated.`, 'Kill'))) return;
+          try {
+            await call('tmuxKill', ref, t.name);
+            toast(`Killed tmux session ${t.name}`);
+            load();
+          } catch (e) {
+            toast(e.message || String(e), { error: true, ms: 6000 });
+          }
+        };
+        return h('tr', { class: t.belongsToProject && !t.openSessionId ? 'tmux-row-detached' : null },
+          h('td', null,
+            h('div', { class: 'mono tmux-name' }, t.name),
+            h('div', { style: { marginTop: '3px' } }, badgeFor(t))),
+          h('td', null,
+            h('div', { class: 'mono' }, t.command || '—'),
+            t.path ? h('div', { class: 'mono muted tmux-path', title: t.path }, t.path) : null),
+          h('td', { class: 'muted', style: { whiteSpace: 'nowrap' } },
+            h('div', null, `${t.windows} win`),
+            t.activityAt ? h('div', { style: { fontSize: '11px' } }, `${timeAgo(t.activityAt)} ago`) : null),
+          h('td', null, h('div', { class: 'row', style: { justifyContent: 'flex-end' } },
+            t.openSessionId
+              ? h('button', { class: 'primary', onclick: focus }, 'Focus')
+              : (!t.opencode ? h('button', { class: 'primary', onclick: attach }, 'Attach') : null),
+            h('button', { class: 'danger', onclick: kill, title: 'Kill tmux session' }, 'Kill'))));
+      })));
+  }
+
+  dlg = modal({
+    title: `Active tmux sessions — ${titleName}`,
+    body,
+    width: '780px',
+    okText: null,
+    cancelText: 'Close',
+    extraButtons: [refreshBtn, killDetachedBtn],
+  });
+  load();
+}
+
 function projectMenu(e, p) {
   contextMenu(e.clientX, e.clientY, [
     { label: 'New session', action: () => openSession(p.id) },
     { label: 'New agent session (OpenCode server)', action: () => openSession(p.id, { kind: 'agent', name: 'agent', command: '' }) },
     { label: 'New ACP agent: OpenCode', action: () => openSession(p.id, { kind: 'acp', acpAgent: 'opencode', name: 'opencode', command: '' }) },
     { label: 'New ACP agent: GitHub Copilot', action: () => openSession(p.id, { kind: 'acp', acpAgent: 'copilot', name: 'copilot', command: '' }) },
+    ...(canUseTmux(p) ? [{ label: 'Active tmux sessions…', action: () => showTmuxSessions({ projectId: p.id }) }] : []),
     { label: 'Start all terminals', action: () => startAll(p.id) },
     ...(anyConnected(p.id) ? [{ label: 'Disconnect all sessions', action: () => call('disconnectProject', p.id) }] : []),
     ...(anyStopped(p.id) ? [{ label: 'Reconnect all sessions', action: () => call('reconnectProject', p.id) }] : []),
@@ -628,6 +774,7 @@ async function newSessionMenu(e, p) {
   const moreHosts = (p.hosts || []).map((id) => allHosts.find((x) => x.id === id)).filter((x) => x && !(p.type === 'ssh' && x.id === p.hostId));
   contextMenu(r.left, r.bottom + 2, [
     { label: `Default session (${p.type === 'local' ? 'local' : p.type.toUpperCase()}${p.directory ? ' · ' + p.directory : ''})`, action: () => openSession(p.id) },
+    ...(canUseTmux(p) ? [{ label: 'Active tmux sessions…', action: () => showTmuxSessions({ projectId: p.id }) }] : []),
     ...(ls.shell ? [{ label: `Local: ${label(ls.shell)}${ls.directory ? ' · ' + ls.directory : ''}`, action: () => openSession(p.id, { shell: { id: ls.shell, dir: ls.directory || '' } }) }] : []),
     // Further dev hosts of the project: a terminal over ssh on that host.
     ...(moreHosts.length ? ['-', ...moreHosts.map((x) => ({ label: `SSH: ${x.name} (${x.user ? x.user + '@' : ''}${x.hostname})`, action: () => openSession(p.id, { hostId: x.id }) }))] : []),
@@ -658,6 +805,7 @@ async function newSessionMenu(e, p) {
 function projectActionsMenu(e, p) {
   const r = e.currentTarget.getBoundingClientRect();
   contextMenu(r.left, r.bottom + 2, [
+    ...(canUseTmux(p) ? [{ label: 'Active tmux sessions…', action: () => showTmuxSessions({ projectId: p.id }) }] : []),
     ...((p.terminals || []).length ? [{ label: 'Start all terminals', action: () => startAll(p.id) }] : []),
     ...(anyConnected(p.id) ? [{ label: 'Disconnect all sessions', action: () => call('disconnectProject', p.id) }] : []),
     ...(anyStopped(p.id) ? [{ label: 'Reconnect all sessions', action: () => call('reconnectProject', p.id) }] : []),
@@ -799,7 +947,7 @@ function renderProject(main) {
     h('button', { class: m === 'tabs' ? 'active' : '', onclick: () => setMode(p, 'tabs') }, 'Tabs'),
     h('button', { class: m === 'tiles' ? 'active' : '', onclick: () => setMode(p, 'tiles'), title: 'Tile view (Ctrl+Shift+G)' }, 'Tiles'),
     isHosts ? null : h('button', { title: 'Install coding agents, deploy MCP servers and skills', onclick: (e) => agents.agentsMenu(ctx, e, p, activeSessionId(p.id)) }, 'Agents ▾'),
-    (p.terminals || []).length || list.length ? h('button', { class: 'icon', title: 'More actions', onclick: (e) => projectActionsMenu(e, p) }, '⋯') : null,
+    (p.terminals || []).length || list.length || canUseTmux(p) ? h('button', { class: 'icon', title: 'More actions', onclick: (e) => projectActionsMenu(e, p) }, '⋯') : null,
     isHosts ? null : h('button', { class: 'icon', title: 'Edit project', onclick: () => pages.editProject(ctx, p) }, '⚙')));
 
   // The bar is rebuilt on every render and its scrollbar is hidden: keep the active tab in view.
@@ -823,7 +971,8 @@ function renderProject(main) {
         isHosts ? h('button', { class: 'primary', onclick: (e) => hostConnectMenu(e) }, '+ Open terminal')
           : h('button', { class: 'primary', onclick: () => openSession(p.id) }, '+ Open session'),
         isHosts ? h('button', { onclick: () => showView('hosts') }, 'Manage hosts')
-          : (p.terminals || []).length ? h('button', { onclick: () => startAll(p.id) }, `▶ Start ${p.terminals.length} terminals`) : null))));
+          : (p.terminals || []).length ? h('button', { onclick: () => startAll(p.id) }, `▶ Start ${p.terminals.length} terminals`) : null,
+        !isHosts && canUseTmux(p) && p.tmux ? h('button', { onclick: () => showTmuxSessions({ projectId: p.id }) }, 'tmux sessions…') : null))));
     return;
   }
 
@@ -1140,7 +1289,7 @@ on('show-view', ({ view }) => showView(view));
 // A file dropped anywhere else must not make the window navigate to it.
 for (const ev of ['dragover', 'drop']) document.addEventListener(ev, (e) => { if ([...(e.dataTransfer?.types || [])].includes('Files')) e.preventDefault(); });
 
-export const ctx = { S, call, render, renderSoon, showView, showExtra, showFiles, openSession, openHostSession, openLocalHostSession, localTerminalAction, selectSession, project, projectSessions, terms, dot, STATUS_LABEL, closeSession, editProject: (p) => pages.editProject(ctx, p) };
+export const ctx = { S, call, render, renderSoon, showView, showExtra, showFiles, showTmuxSessions, openSession, openHostSession, openLocalHostSession, localTerminalAction, selectSession, project, projectSessions, terms, dot, STATUS_LABEL, closeSession, editProject: (p) => pages.editProject(ctx, p) };
 
 // ---------- boot ----------
 (async () => {
