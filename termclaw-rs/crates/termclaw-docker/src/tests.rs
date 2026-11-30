@@ -160,7 +160,7 @@ while True:
         buf = buf[int(m.group(1)) if m else 0:]
         method, path = head.split(' ')[0], head.split(' ')[1]
         if log:
-            with open(log, 'a') as f:
+            with open(f'{log}.{os.getpid()}', 'a') as f:
                 f.write(method + ' ' + path + '\n')
         if path.startswith('/logs'):
             out.write(b'HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\nTransfer-Encoding: chunked\r\n\r\n')
@@ -190,7 +190,17 @@ fn fake_client(dir: &Path, py: &str) -> (Arc<DockerClient>, std::path::PathBuf) 
 }
 
 fn requests(log: &Path) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_to_string(log).unwrap().lines().filter(|l| !l.is_empty()).map(str::to_string).collect();
+    let prefix = format!("{}.", log.file_name().unwrap().to_string_lossy());
+    let mut v = Vec::new();
+    for entry in std::fs::read_dir(log.parent().unwrap()).unwrap().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            for l in std::fs::read_to_string(entry.path()).unwrap().lines() {
+                if !l.is_empty() {
+                    v.push(l.to_string());
+                }
+            }
+        }
+    }
     v.sort();
     v
 }
