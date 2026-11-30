@@ -221,7 +221,11 @@ async fn engine_api_over_a_stdio_process() {
 
 #[tokio::test]
 async fn dial_process_that_fails_reports_its_stderr() {
-    let c = DockerClient::new(Spec::new("sh", vec!["-c".into(), "echo 'permission denied while trying to connect to the docker API' >&2; exit 1".into()]));
+    #[cfg(windows)]
+    let spec = Spec::new("cmd", vec!["/C".into(), "echo permission denied while trying to connect to the docker API 1>&2 & exit 1".into()]);
+    #[cfg(not(windows))]
+    let spec = Spec::new("sh", vec!["-c".into(), "echo 'permission denied while trying to connect to the docker API' >&2; exit 1".into()]);
+    let c = DockerClient::new(spec);
     let e = c.request("GET", "/info", 30000).await.unwrap_err();
     assert!(e.contains("permission denied"), "{e}");
     let c = DockerClient::new(Spec::new("termclaw-no-such-docker-binary", vec![]));
