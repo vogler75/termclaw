@@ -226,7 +226,28 @@ async fn loop_parses_stdout_samples_and_reports_the_exit() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("out.txt");
     std::fs::write(&file, format!("noise\n@@TC BEGIN\n{text}@@TC END\n")).unwrap();
-    let script = format!("cat {}; echo 'ssh: connect failed' >&2; exit 3", shq(&file.to_string_lossy()));
+    #[cfg(windows)]
+    let spec = Spec::new(
+        "cmd",
+        vec![
+            "/C".into(),
+            "type".into(),
+            file.to_string_lossy().into_owned(),
+            "&".into(),
+            "echo".into(),
+            "ssh:".into(),
+            "connect".into(),
+            "failed>&2".into(),
+            "&".into(),
+            "exit".into(),
+            "3".into(),
+        ],
+    );
+    #[cfg(not(windows))]
+    let spec = {
+        let script = format!("cat {}; echo 'ssh: connect failed' >&2; exit 3", shq(&file.to_string_lossy()));
+        Spec::new("sh", vec!["-c".into(), script])
+    };
     let m = ProjectMonitor::new("p1");
     {
         let mut s = m.lock();
@@ -234,7 +255,7 @@ async fn loop_parses_stdout_samples_and_reports_the_exit() {
         s.proc_gen = 7;
     }
     let mut rx = c.events.subscribe();
-    run_loop(Arc::downgrade(&m), Arc::downgrade(&c), 7, Spec::new("sh", vec!["-c".into(), script])).await;
+    run_loop(Arc::downgrade(&m), Arc::downgrade(&c), 7, spec).await;
     let mut snaps = vec![];
     while let Ok(e) = rx.try_recv() {
         if e.channel == "monitor:update" {
