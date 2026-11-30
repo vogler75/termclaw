@@ -12,7 +12,8 @@ const EXE = process.platform === 'win32' ? '.exe' : '';
 const MCP_PORT = 47950;
 
 (async () => {
-  const bin = process.argv[2] ? path.resolve(process.argv[2]) : findBin();
+  let bin = process.argv[2] ? path.resolve(process.argv[2]) : findBin();
+  if (!fs.existsSync(bin) && EXE && !bin.endsWith(EXE) && fs.existsSync(bin + EXE)) bin += EXE;
   if (!fs.existsSync(bin)) throw new Error('Binary not found: ' + bin);
   const res = { bin, start: false, terminal: false, mcp: 'fail', bridge: false };
   let T;
