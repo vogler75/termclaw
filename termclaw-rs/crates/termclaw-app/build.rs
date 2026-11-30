@@ -48,8 +48,15 @@ fn ensure_stdio_bridge() {
     let bin = dir.join(format!("termclaw-mcp-stdio-{target}{ext}"));
     // tauri-build copies externalBin into target/<profile>/, the same place cargo puts the bridge:
     // reuse an already built bridge so the copy does not clobber it with an empty file.
-    let profile_dir = Path::new(&std::env::var("OUT_DIR").unwrap()).ancestors().nth(3).map(Path::to_path_buf);
-    let built = profile_dir.map(|d| d.join(format!("termclaw-mcp-stdio{ext}"))).filter(|p| p.metadata().is_ok_and(|m| m.len() > 0));
+    let out_dir = Path::new(&std::env::var("OUT_DIR").unwrap()).to_path_buf();
+    let profile_dir = out_dir
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "build"))
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf);
+    let built = profile_dir
+        .map(|d| d.join(format!("termclaw-mcp-stdio{ext}")))
+        .filter(|p| p.metadata().is_ok_and(|m| m.is_file() && m.len() > 0));
     let empty = bin.metadata().map(|m| m.len() == 0).unwrap_or(true);
     if empty {
         std::fs::create_dir_all(&dir).unwrap();
