@@ -55,6 +55,92 @@ fn tools() -> &'static Vec<Value> {
     T.get_or_init(|| serde_json::from_str(TOOLS_JSON).expect("tools.json"))
 }
 
+/// Tools exposed on a session-scoped endpoint (`/mcp/<slug>`): always bound to the single
+/// configured session, so `session` and `project` arguments are not needed.
+fn scoped_tools() -> &'static Vec<Value> {
+    static T: OnceLock<Vec<Value>> = OnceLock::new();
+    T.get_or_init(|| {
+        const SCOPED_NAMES: [&str; 5] = ["list_sessions", "send_to_session", "read_output", "wait_until_idle", "run_command"];
+        tools()
+            .iter()
+            .filter(|t| SCOPED_NAMES.contains(&s(t, "name")))
+            .map(|t| {
+                let mut t = t.clone();
+                let name = s(&t, "name").to_string();
+                if let Some(schema) = t.get_mut("inputSchema").and_then(Value::as_object_mut) {
+                    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+                        props.remove("session");
+                        props.remove("project");
+                        if name == "send_to_session" {
+                            props.insert(
+                                "sender".into(),
+                                json!({
+                                    "type": "string",
+                                    "description": "Optional sender label (used when X-TermClaw-Sender header is not set)"
+                                }),
+                            );
+                        }
+                    }
+                    if let Some(req) = schema.get_mut("required").and_then(Value::as_array_mut) {
+                        req.retain(|v| v.as_str() != Some("session") && v.as_str() != Some("project"));
+                        if req.is_empty() {
+                            schema.remove("required");
+                        }
+                    }
+                }
+                t
+            })
+            .collect()
+    })
+}
+
+/// Configured session-scoped MCP endpoint (`settings.mcp.endpoints[]`).
+#[derive(Clone, Debug)]
+struct EndpointCfg {
+    slug: String,
+    project_id: String,
+    session: String,
+    tag_sender: bool,
+}
+
+fn normalize_slug(raw: &str) -> String {
+    raw.trim().trim_matches('/').to_string()
+}
+
+fn find_endpoint(core: &Core, slug: &str) -> Option<EndpointCfg> {
+    let want = normalize_slug(slug);
+    if want.is_empty() || want.contains('/') {
+        return None;
+    }
+    let st = core.store();
+    let list = get(get(st.settings(), "mcp"), "endpoints").as_array()?;
+    for e in list {
+        let p = normalize_slug(&js_string(get(e, "path")));
+        if p == want {
+            let project_id = js_string(get(e, "projectId"));
+            let session = js_string(get(e, "session"));
+            if project_id.is_empty() || session.is_empty() {
+                return None;
+            }
+            let tag_sender = e.get("tagSender").and_then(Value::as_bool).unwrap_or(true);
+            return Some(EndpointCfg { slug: p, project_id, session, tag_sender });
+        }
+    }
+    None
+}
+
+fn sender_header(headers: &HeaderMap) -> Option<String> {
+    for name in ["x-termclaw-sender", "x-sender"] {
+        if let Some(v) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
@@ -107,6 +193,10 @@ struct AuthCtx {
 struct Client {
     ctx: AuthCtx,
     external: bool,
+    /// If connected via `/mcp/<slug>`, the configured endpoint slug; `None` for `/mcp`.
+    endpoint: Option<String>,
+    /// Sender identity from `X-TermClaw-Sender` / `X-Sender` captured at `initialize`.
+    default_sender: Option<String>,
     subs: Mutex<HashSet<String>>,
     /// The standalone GET SSE stream (server-initiated notifications).
     stream: Mutex<Option<mpsc::UnboundedSender<String>>>,
@@ -438,7 +528,7 @@ fn notify_status(core: &Arc<Core>, id: &str) {
     let clients: Vec<Arc<Client>> = srv(core).clients.lock().unwrap().values().cloned().collect();
     let restrict = restrict_to_shared(core);
     for c in clients {
-        if c.subs.lock().unwrap().contains(&uri) && can_see(&c.ctx, &sess, restrict) {
+        if c.subs.lock().unwrap().contains(&uri) && can_see_client(core, &c, &sess, restrict) {
             c.notify(&json!({"jsonrpc": "2.0", "method": "notifications/resources/updated", "params": {"uri": uri}}));
         }
     }
@@ -536,11 +626,19 @@ async fn handle(State(ctx): State<Ctx>, req: Request) -> Response {
     if external && !auth.token_id.is_empty() {
         core.audit.add(json!({"source": "external", "action": "request", "token": auth.token_name, "detail": format!("{method} {path}"), "remote": who}));
     }
-    if path != "/mcp" {
+    let endpoint = if path == "/mcp" {
+        None
+    } else if let Some(slug) = path.strip_prefix("/mcp/").filter(|s| !s.is_empty() && !s.contains('/')) {
+        match find_endpoint(&core, slug) {
+            Some(ep) => Some(ep.slug),
+            None => return empty(404),
+        }
+    } else {
         return empty(404);
-    }
+    };
 
     let headers = req.headers().clone();
+    let req_sender = sender_header(&headers);
     let mut body: Option<Value> = None;
     if method == Method::POST {
         let raw: Bytes = match axum::body::to_bytes(req.into_body(), MAX_BODY).await {
@@ -566,6 +664,9 @@ async fn handle(State(ctx): State<Ctx>, req: Request) -> Response {
         if c.ctx.token_id != auth.token_id {
             return empty(403);
         }
+        if c.endpoint != endpoint {
+            return empty(404);
+        }
     }
     let target = match client {
         Some(c) => Target::Existing(sid.clone().unwrap_or_default(), c),
@@ -582,15 +683,21 @@ async fn handle(State(ctx): State<Ctx>, req: Request) -> Response {
                     if sid.is_some() { "Unknown session" } else { "No session; send initialize first" },
                 );
             }
-            core.audit.add(json!({"source": if external { "external" } else { "mcp" }, "action": "connect", "token": auth.token_name, "remote": who}));
-            Target::New(auth, external)
+            core.audit.add(json!({
+                "source": if external { "external" } else { "mcp" },
+                "action": "connect",
+                "token": auth.token_name,
+                "detail": endpoint.as_ref().map(|e| format!("/mcp/{e}")).unwrap_or_default(),
+                "remote": who,
+            }));
+            Target::New(auth, external, endpoint, req_sender.clone())
         }
     };
-    transport(&core, &ctx.shutdown, method, &headers, body, target).await
+    transport(&core, &ctx.shutdown, method, &headers, body, target, req_sender).await
 }
 
 enum Target {
-    New(AuthCtx, bool),
+    New(AuthCtx, bool, Option<String>, Option<String>),
     Existing(String, Arc<Client>),
 }
 
@@ -614,6 +721,7 @@ async fn transport(
     headers: &HeaderMap,
     body: Option<Value>,
     target: Target,
+    req_sender: Option<String>,
 ) -> Response {
     let accept = header_str(headers, "accept").to_string();
     match method {
@@ -682,7 +790,7 @@ async fn transport(
                     }
                     (sid, client)
                 }
-                Target::New(auth, external) => {
+                Target::New(auth, external, endpoint, default_sender) => {
                     if messages.len() > 1 {
                         return rpc_http_error(400, -32600, "Invalid Request: Only one initialization request is allowed");
                     }
@@ -690,6 +798,8 @@ async fn transport(
                     let client = Arc::new(Client {
                         ctx: auth,
                         external,
+                        endpoint,
+                        default_sender,
                         subs: Mutex::new(HashSet::new()),
                         stream: Mutex::new(None),
                         closed: watch::channel(false).0,
@@ -719,9 +829,9 @@ async fn transport(
                 let key = get(&m, "id").to_string();
                 let (ctx_tx, cancel) = watch::channel(false);
                 client.cancels.lock().unwrap().insert(key.clone(), ctx_tx);
-                let (core, client, tx) = (core.clone(), client.clone(), tx.clone());
+                let (core, client, tx, req_sender) = (core.clone(), client.clone(), tx.clone(), req_sender.clone());
                 tokio::spawn(async move {
-                    let out = handle_message(&core, &client, &m, cancel).await;
+                    let out = handle_message(&core, &client, &m, cancel, req_sender).await;
                     client.cancels.lock().unwrap().remove(&key);
                     let _ = tx.send(sse_event(&out.to_string()));
                 });
@@ -841,9 +951,9 @@ fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-async fn handle_message(core: &Arc<Core>, client: &Arc<Client>, m: &Value, cancel: watch::Receiver<bool>) -> Value {
+async fn handle_message(core: &Arc<Core>, client: &Arc<Client>, m: &Value, cancel: watch::Receiver<bool>, req_sender: Option<String>) -> Value {
     let id = get(m, "id");
-    match dispatch(core, client, s(m, "method"), m.get("params"), cancel).await {
+    match dispatch(core, client, s(m, "method"), m.get("params"), cancel, req_sender).await {
         Ok(v) => rpc_result(id, v),
         Err((code, msg)) => rpc_error(id, code, &msg),
     }
@@ -858,7 +968,27 @@ fn require_params(params: Option<&Value>) -> Result<&Value, (i64, String)> {
     }
 }
 
-async fn dispatch(core: &Arc<Core>, client: &Arc<Client>, method: &str, params: Option<&Value>, cancel: watch::Receiver<bool>) -> RpcResult {
+fn scoped_instructions(core: &Core, slug: &str) -> String {
+    let target = find_endpoint(core, slug)
+        .map(|ep| {
+            let pname = core.store().find_project(&ep.project_id).map(|p| s(p, "name").to_string()).unwrap_or_else(|| ep.project_id.clone());
+            format!("{pname}/{}", ep.session)
+        })
+        .unwrap_or_else(|| slug.to_string());
+    format!(
+        "TermClaw session-scoped endpoint (/mcp/{slug}) bound to session \"{target}\".\n\
+         All tools (send_to_session, read_output, wait_until_idle, list_sessions, run_command) automatically target this session — no session or project argument is needed."
+    )
+}
+
+async fn dispatch(
+    core: &Arc<Core>,
+    client: &Arc<Client>,
+    method: &str,
+    params: Option<&Value>,
+    cancel: watch::Receiver<bool>,
+    req_sender: Option<String>,
+) -> RpcResult {
     match method {
         "initialize" => {
             let p = require_params(params)?;
@@ -885,15 +1015,19 @@ async fn dispatch(core: &Arc<Core>, client: &Arc<Client>, method: &str, params: 
             }
             let requested = s(p, "protocolVersion");
             let version = if SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) { requested } else { LATEST_PROTOCOL_VERSION };
+            let instructions = match &client.endpoint {
+                Some(slug) => scoped_instructions(core, slug),
+                None => SERVER_INSTRUCTIONS.to_string(),
+            };
             Ok(json!({
                 "protocolVersion": version,
                 "capabilities": {"resources": {"subscribe": true, "listChanged": true}, "logging": {}, "tools": {"listChanged": true}},
                 "serverInfo": {"name": "termclaw", "version": core.version},
-                "instructions": SERVER_INSTRUCTIONS,
+                "instructions": instructions,
             }))
         }
         "ping" | "logging/setLevel" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": visible_tools(&client.ctx)})),
+        "tools/list" => Ok(json!({"tools": visible_tools(client)})),
         "tools/call" => {
             let p = require_params(params)?;
             let mut issues = vec![];
@@ -906,11 +1040,11 @@ async fn dispatch(core: &Arc<Core>, client: &Arc<Client>, method: &str, params: 
             if !issues.is_empty() {
                 return Err(params_error(issues));
             }
-            Ok(call_tool(core, client, s(p, "name"), p.get("arguments").cloned().unwrap_or_else(|| json!({})), cancel).await)
+            Ok(call_tool(core, client, s(p, "name"), p.get("arguments").cloned().unwrap_or_else(|| json!({})), cancel, req_sender).await)
         }
         "resources/list" => {
             let restrict = restrict_to_shared(core);
-            let list: Vec<Value> = visible(core, &client.ctx, restrict)
+            let list: Vec<Value> = visible_for_client(core, client, restrict)
                 .iter()
                 .map(|x| {
                     json!({
@@ -938,7 +1072,7 @@ async fn dispatch(core: &Arc<Core>, client: &Arc<Client>, method: &str, params: 
             let Some((project, name)) = match_status_uri(&href) else {
                 return Err((-32602, format!("MCP error -32602: Resource {href} not found")));
             };
-            let sess = resolve(core, &client.ctx, &percent_decode(&name, false), Some(&percent_decode(&project, false))).map_err(|e| (-32603, e))?;
+            let sess = resolve_resource(core, client, &percent_decode(&name, false), Some(&percent_decode(&project, false))).map_err(|e| (-32603, e))?;
             let text = session_info(&sess).to_string();
             Ok(json!({"contents": [{"uri": href, "mimeType": "application/json", "text": text}]}))
         }
@@ -967,8 +1101,9 @@ fn match_status_uri(href: &str) -> Option<(String, String)> {
     (ok(p) && ok(n)).then(|| (p.to_string(), n.to_string()))
 }
 
-fn visible_tools(ctx: &AuthCtx) -> Vec<Value> {
-    tools().iter().filter(|t| !(ctx.read_only && WRITE_TOOLS.contains(&s(t, "name")))).cloned().collect()
+fn visible_tools(client: &Client) -> Vec<Value> {
+    let list = if client.endpoint.is_some() { scoped_tools() } else { tools() };
+    list.iter().filter(|t| !(client.ctx.read_only && WRITE_TOOLS.contains(&s(t, "name")))).cloned().collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -987,9 +1122,33 @@ fn can_see(ctx: &AuthCtx, sess: &SessionRef, restrict: bool) -> bool {
     !restrict || b.state().shared
 }
 
-/// `_visible(ctx)`.
-fn visible(core: &Arc<Core>, ctx: &AuthCtx, restrict: bool) -> Vec<SessionRef> {
-    sessions::manager(core).list(None).into_iter().filter(|x| can_see(ctx, x, restrict)).collect()
+fn resolve_endpoint_session(core: &Arc<Core>, slug: &str) -> Result<(EndpointCfg, SessionRef), String> {
+    let Some(ep) = find_endpoint(core, slug) else {
+        return Err(format!("MCP endpoint /mcp/{slug} not found"));
+    };
+    let found = sessions::manager(core).find(core, &ep.session, Some(&ep.project_id));
+    match found {
+        Some(sess) => Ok((ep, sess)),
+        None => {
+            let pname = core.store().find_project(&ep.project_id).map(|p| s(p, "name").to_string()).unwrap_or_else(|| ep.project_id.clone());
+            Err(format!("Target session {pname}/{} for endpoint /mcp/{slug} is not running", ep.session))
+        }
+    }
+}
+
+fn can_see_client(core: &Arc<Core>, client: &Client, sess: &SessionRef, restrict: bool) -> bool {
+    if let Some(slug) = &client.endpoint {
+        return resolve_endpoint_session(core, slug).is_ok_and(|(_, target)| target.base().id == sess.base().id);
+    }
+    can_see(&client.ctx, sess, restrict)
+}
+
+/// `_visible(ctx)` respecting endpoint scoping.
+fn visible_for_client(core: &Arc<Core>, client: &Client, restrict: bool) -> Vec<SessionRef> {
+    if let Some(slug) = &client.endpoint {
+        return resolve_endpoint_session(core, slug).map(|(_, s)| vec![s]).unwrap_or_default();
+    }
+    sessions::manager(core).list(None).into_iter().filter(|x| can_see(&client.ctx, x, restrict)).collect()
 }
 
 /// `_resolve(ctx, ref, project)`.
@@ -1000,6 +1159,18 @@ fn resolve(core: &Arc<Core>, ctx: &AuthCtx, r: &str, project: Option<&str>) -> R
         Some(x) if can_see(ctx, &x, restrict_to_shared(core)) => Ok(x),
         _ => Err(format!("Session not found or not shared: {}{r}", project.map(|p| format!("{p}/")).unwrap_or_default())),
     }
+}
+
+fn resolve_resource(core: &Arc<Core>, client: &Client, r: &str, project: Option<&str>) -> Result<SessionRef, String> {
+    if let Some(slug) = &client.endpoint {
+        let (_, target) = resolve_endpoint_session(core, slug)?;
+        let found = sessions::manager(core).find(core, r, project.filter(|p| !p.is_empty()));
+        return match found {
+            Some(x) if x.base().id == target.base().id => Ok(x),
+            _ => Err(format!("Session not available on endpoint /mcp/{slug}")),
+        };
+    }
+    resolve(core, &client.ctx, r, project)
 }
 
 fn project_name(sess: &SessionRef) -> String {
@@ -1176,8 +1347,15 @@ fn check_value(prop: &Value, v: Option<&Value>, path: String, issues: &mut Vec<S
     }
 }
 
-async fn call_tool(core: &Arc<Core>, client: &Arc<Client>, name: &str, args: Value, cancel: watch::Receiver<bool>) -> Value {
-    let Some(tool) = visible_tools(&client.ctx).into_iter().find(|t| s(t, "name") == name) else {
+async fn call_tool(
+    core: &Arc<Core>,
+    client: &Arc<Client>,
+    name: &str,
+    args: Value,
+    cancel: watch::Receiver<bool>,
+    req_sender: Option<String>,
+) -> Value {
+    let Some(tool) = visible_tools(client).into_iter().find(|t| s(t, "name") == name) else {
         return error_result(format!("MCP error -32602: Tool {name} not found"));
     };
     let args = match validate(get(&tool, "inputSchema"), &args) {
@@ -1194,14 +1372,22 @@ async fn call_tool(core: &Arc<Core>, client: &Arc<Client>, name: &str, args: Val
     } else {
         "mcp"
     };
-    let call = Call { core, ctx: &client.ctx, cancel };
+    let call = Call { core, client, ctx: &client.ctx, cancel, req_sender: req_sender.as_deref() };
+    let audit_detail = match &client.endpoint {
+        Some(slug) => format!("[/mcp/{slug}] {}", summarize_args(&args)),
+        None => summarize_args(&args),
+    };
+    let token_label = match req_sender.as_deref().or(client.default_sender.as_deref()) {
+        Some(sender) if !sender.is_empty() && sender != client.ctx.token_name => format!("{} ({sender})", client.ctx.token_name),
+        _ => client.ctx.token_name.clone(),
+    };
     match run_tool(&call, name, &args).await {
         Ok(v) => {
-            core.audit.add(json!({"source": source, "token": client.ctx.token_name, "action": name, "detail": summarize_args(&args), "ms": started.elapsed().as_millis() as u64}));
+            core.audit.add(json!({"source": source, "token": token_label, "action": name, "detail": audit_detail, "ms": started.elapsed().as_millis() as u64}));
             text_result(&v)
         }
         Err(e) => {
-            core.audit.add(json!({"source": source, "token": client.ctx.token_name, "action": name, "detail": summarize_args(&args), "error": e}));
+            core.audit.add(json!({"source": source, "token": token_label, "action": name, "detail": audit_detail, "error": e}));
             error_result(format!("Error: {e}"))
         }
     }
@@ -1209,8 +1395,30 @@ async fn call_tool(core: &Arc<Core>, client: &Arc<Client>, name: &str, args: Val
 
 struct Call<'a> {
     core: &'a Arc<Core>,
+    client: &'a Client,
     ctx: &'a AuthCtx,
     cancel: watch::Receiver<bool>,
+    req_sender: Option<&'a str>,
+}
+
+impl<'a> Call<'a> {
+    fn resolve_target(&self, a: &Value) -> Result<(Option<EndpointCfg>, SessionRef), String> {
+        if let Some(slug) = &self.client.endpoint {
+            let (ep, sess) = resolve_endpoint_session(self.core, slug)?;
+            return Ok((Some(ep), sess));
+        }
+        let sess = resolve(self.core, self.ctx, arg(a, "session").unwrap_or(""), arg(a, "project"))?;
+        Ok((None, sess))
+    }
+
+    fn effective_sender(&self, a: &Value) -> Option<String> {
+        self.req_sender
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.client.default_sender.as_deref().filter(|s| !s.is_empty()))
+            .or_else(|| arg(a, "sender").map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| Some(self.ctx.token_name.as_str()).filter(|s| !s.is_empty()))
+            .map(String::from)
+    }
 }
 
 fn arg<'a>(a: &'a Value, k: &str) -> Option<&'a str> {
@@ -1294,7 +1502,7 @@ async fn run_tool(call: &Call<'_>, name: &str, a: &Value) -> Result<Value, Strin
             Ok(Value::Array(list))
         }
         "list_sessions" => {
-            let mut list = visible(core, ctx, restrict_to_shared(core));
+            let mut list = visible_for_client(core, call.client, restrict_to_shared(core));
             if let Some(project) = arg(a, "project").filter(|p| !p.is_empty()) {
                 let pid = core.store().find_project(project).map(|p| s(p, "id").to_string());
                 list.retain(|x| pid.as_deref() == Some(x.base().project_id.as_str()));
@@ -1302,7 +1510,7 @@ async fn run_tool(call: &Call<'_>, name: &str, a: &Value) -> Result<Value, Strin
             Ok(Value::Array(list.iter().map(session_info).collect()))
         }
         "read_output" => {
-            let sess = resolve(core, ctx, arg(a, "session").unwrap_or(""), arg(a, "project"))?;
+            let (_, sess) = call.resolve_target(a)?;
             let lines = arg_num(a, "lines").filter(|n| *n != 0);
             let out = sess.read_output(lines.unwrap_or(50) as usize, arg_num(a, "since"));
             let mut r = json!({
@@ -1320,7 +1528,7 @@ async fn run_tool(call: &Call<'_>, name: &str, a: &Value) -> Result<Value, Strin
             Ok(r)
         }
         "wait_until_idle" => {
-            let sess = resolve(core, ctx, arg(a, "session").unwrap_or(""), arg(a, "project"))?;
+            let (_, sess) = call.resolve_target(a)?;
             let started = Instant::now();
             let timeout = arg_num(a, "timeout_sec").filter(|n| *n != 0).unwrap_or(600);
             let mut rx = srv(core).status_tx.subscribe();
@@ -1404,10 +1612,20 @@ async fn run_tool(call: &Call<'_>, name: &str, a: &Value) -> Result<Value, Strin
         }
         "send_to_session" => {
             require(core, "allowSend", "Sending to sessions")?;
-            let sess = resolve(core, ctx, arg(a, "session").unwrap_or(""), arg(a, "project"))?;
+            let (ep, sess) = call.resolve_target(a)?;
             let enter = a.get("enter") != Some(&Value::Bool(false));
-            sess.clone().send(arg(a, "text").unwrap_or("").to_string(), enter).await?;
-            Ok(json!({"ok": true, "session": sess.base().name(), "project": project_name_value(&sess)}))
+            let raw_text = arg(a, "text").unwrap_or("");
+            let sender = if ep.as_ref().is_some_and(|e| e.tag_sender) { call.effective_sender(a) } else { None };
+            let text = match &sender {
+                Some(who) => format!("[from: {who}]\n{raw_text}"),
+                None => raw_text.to_string(),
+            };
+            sess.clone().send(text, enter).await?;
+            let mut res = json!({"ok": true, "session": sess.base().name(), "project": project_name_value(&sess)});
+            if let Some(who) = sender {
+                res["sender"] = json!(who);
+            }
+            Ok(res)
         }
         "open_session" => {
             require(core, "allowOpenSession", "Opening sessions")?;
@@ -1452,7 +1670,7 @@ async fn run_tool(call: &Call<'_>, name: &str, a: &Value) -> Result<Value, Strin
         }
         "run_command" => {
             require(core, "allowRunCommand", "Running saved commands")?;
-            let sess = resolve(core, ctx, arg(a, "session").unwrap_or(""), arg(a, "project"))?;
+            let (_, sess) = call.resolve_target(a)?;
             let command = arg(a, "command").unwrap_or("");
             let p = sess.base().project().unwrap_or(Value::Null);
             let cmds = get(&p, "commands").as_array().cloned().unwrap_or_default();

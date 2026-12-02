@@ -15,6 +15,7 @@ struct Inner {
     client: Client,
     url: String,
     token: String,
+    sender: Option<String>,
     session: StdMutex<Option<String>>,
     proto: StdMutex<Option<String>>,
     out: Mutex<tokio::io::Stdout>,
@@ -50,6 +51,9 @@ async fn deliver(inner: &Inner, v: Value) {
 
 fn common_headers(inner: &Inner, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     let mut rb = rb.header(header::AUTHORIZATION, format!("Bearer {}", inner.token));
+    if let Some(sender) = &inner.sender {
+        rb = rb.header("x-termclaw-sender", sender);
+    }
     if let Some(s) = inner.session.lock().unwrap().clone() {
         rb = rb.header("mcp-session-id", s);
     }
@@ -222,10 +226,12 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let sender = std::env::var("TERMCLAW_MCP_SENDER").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let inner: Shared = Arc::new(Inner {
         client: Client::new(),
         url,
         token,
+        sender,
         session: StdMutex::new(None),
         proto: StdMutex::new(None),
         out: Mutex::new(tokio::io::stdout()),

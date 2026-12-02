@@ -38,7 +38,8 @@ pub fn default_settings() -> Value {
             "oauthAllowedGroup": "",
             "oauthFullGroup": "",
             "oauthScopes": "openid profile email",
-            "publicUrl": ""
+            "publicUrl": "",
+            "endpoints": []
         },
         "web": {
             "enabled": false,

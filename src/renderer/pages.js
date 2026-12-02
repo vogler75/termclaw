@@ -540,6 +540,7 @@ export function renderMcp(ctx, main) {
         field('Port', port),
         h('div', { class: 'full row' }, h('div', { class: 'spacer' }), h('button', { onclick: async () => { await call('updateSettings', { mcp: { bind: bind.value.trim() || '127.0.0.1', port: Number(port.value) || 47900 } }); reloadConfig(ctx); toast('MCP server restarted'); } }, 'Apply'))),
       h('p', { class: 'muted' }, 'Streamable HTTP at ', h('code', null, localUrl), '. Local clients send ', h('code', null, 'Authorization: Bearer <token>'), ' with a token below; web clients such as claude.ai sign in with OAuth (see below). For access from outside, publish the port through a reverse proxy or tunnel with HTTPS — see docs/nginx.conf. External requests are logged.')),
+    endpointsCard(ctx, localUrl),
     oauthCard(ctx),
     h('div', { class: 'card' },
       h('div', { class: 'row' }, h('h2', { style: { margin: 0 } }, 'Tokens'), h('div', { class: 'spacer' }),
@@ -564,6 +565,129 @@ export function renderMcp(ctx, main) {
       h('p', null, 'Clients that only support stdio (e.g. Claude Desktop) via the bridge:'),
       h('pre', { class: 'secret' }, JSON.stringify({ mcpServers: { termclaw: { command: S.stdioBridge || 'termclaw-mcp-stdio', args: [localUrl], env: { TERMCLAW_MCP_TOKEN: '<token>' } } } }, null, 2))));
   renderTokens();
+}
+
+// Session-scoped MCP endpoints (/mcp/<slug> -> one chosen ACP or terminal session).
+function endpointsCard(ctx, localUrl) {
+  const { S, call } = ctx;
+  const cfg = S.config.settings.mcp || {};
+  const list = Array.isArray(cfg.endpoints) ? cfg.endpoints : [];
+  const saveList = async (next) => {
+    await call('updateSettings', { mcp: { endpoints: next } });
+    await reloadConfig(ctx);
+  };
+  const body = !list.length
+    ? h('div', { class: 'muted', style: { marginTop: '10px' } }, 'No session endpoints yet. Add one to expose a dedicated URL (/mcp/<name>) bound to a single ACP or terminal session.')
+    : h('table', { class: 'list', style: { marginTop: '10px' } },
+        h('tr', null, ['Path', 'Target session', 'Tag sender', ''].map((t) => h('th', null, t))),
+        list.map((ep) => {
+          const p = ctx.project(ep.projectId);
+          const s = [...S.sessions.values()].find((x) => x.projectId === ep.projectId && x.name === ep.session);
+          const url = `${localUrl}/${ep.path}`;
+          const cmd = `claude mcp add --transport http ${ep.path} ${url} --header "Authorization: Bearer <token>" --header "X-TermClaw-Sender: <client-name>"`;
+          return h('tr', null,
+            h('td', { class: 'mono' }, `/mcp/${ep.path}`),
+            h('td', null,
+              h('span', { class: 'dot ' + (s ? s.status : 'none'), style: { width: '7px', height: '7px', marginRight: '6px' }, title: s ? ctx.STATUS_LABEL[s.status] : 'not running' }),
+              `${p ? p.name : ep.projectId} / ${ep.session}`,
+              s ? h('span', { class: 'tag', style: { marginLeft: '6px' } }, s.kind) : h('span', { class: 'muted', style: { marginLeft: '6px' } }, '(not running)')),
+            h('td', null, h('input', {
+              type: 'checkbox',
+              checked: ep.tagSender !== false,
+              title: 'Prepend [from: <sender>] using X-TermClaw-Sender header (fallback: token name)',
+              onchange: async (e) => saveList(list.map((x) => (x.id === ep.id ? { ...x, tagSender: e.target.checked } : x))),
+            })),
+            h('td', null, h('div', { class: 'row' },
+              h('button', { title: cmd, onclick: () => { call('copy', cmd); toast('Claude Code command copied'); } }, 'Copy cmd'),
+              h('button', { onclick: () => editEndpoint(ctx, ep, localUrl, list, saveList) }, 'Edit'),
+              h('button', { class: 'icon danger', title: 'Delete', onclick: () => saveList(list.filter((x) => x.id !== ep.id)) }, '✕'))));
+        }));
+  return h('div', { class: 'card' },
+    h('div', { class: 'row' },
+      h('h2', { style: { margin: 0 } }, 'Session endpoints'),
+      h('div', { class: 'spacer' }),
+      h('button', { onclick: () => editEndpoint(ctx, null, localUrl, list, saveList) }, '+ Endpoint')),
+    body,
+    h('p', { class: 'muted', style: { marginTop: '10px', marginBottom: 0 } },
+      'Clients on ', h('code', null, '/mcp/<name>'), ' can only access the bound session (all session tools work without a session argument). Pass ',
+      h('code', null, 'X-TermClaw-Sender: <client>'), ' as an HTTP header (or ', h('code', null, 'TERMCLAW_MCP_SENDER'), ' for the stdio bridge) to tag forwarded messages with ', h('code', null, '[from: <client>]'), '.'));
+}
+
+function editEndpoint(ctx, ep, localUrl, list, saveList) {
+  const { S } = ctx;
+  const projects = S.config.projects || [];
+  const running = [...S.sessions.values()];
+  const slugInp = h('input', { value: ep ? ep.path : '', placeholder: 'e.g. orchestrator or myxyz' });
+  const projSel = h('select', null,
+    projects.map((p) => h('option', { value: p.id, selected: ep ? ep.projectId === p.id : false }, p.name)));
+  const sessInp = h('input', { value: ep ? ep.session : '', placeholder: 'Session name, e.g. agent or shell-1' });
+  const tagSender = h('input', { type: 'checkbox', checked: ep ? ep.tagSender !== false : true });
+  const preview = h('div', { class: 'muted mono' });
+  const syncPreview = () => {
+    const s = slugInp.value.trim().replace(/^\/+|\/+$/g, '');
+    preview.textContent = `${localUrl}/${s || '<name>'}`;
+  };
+  slugInp.addEventListener('input', syncPreview);
+  syncPreview();
+
+  const pickRunning = running.length
+    ? h('select', {
+        onchange: (e) => {
+          const s = running.find((x) => x.id === e.target.value);
+          if (!s) return;
+          projSel.value = s.projectId;
+          sessInp.value = s.name;
+        },
+      },
+      h('option', { value: '' }, 'Pick a running session…'),
+      running.map((s) => {
+        const p = ctx.project(s.projectId);
+        return h('option', { value: s.id, selected: ep && ep.projectId === s.projectId && ep.session === s.name }, `${p ? p.name : s.projectId} / ${s.name} (${s.kind})`);
+      }))
+    : null;
+
+  if (!ep && running.length && !sessInp.value) {
+    projSel.value = running[0].projectId;
+    sessInp.value = running[0].name;
+  }
+
+  modal({
+    title: ep ? `Edit endpoint /mcp/${ep.path}` : 'New session endpoint',
+    width: '540px',
+    body: h('div', { class: 'form' },
+      field('Sub-path', slugInp, preview),
+      pickRunning ? field('Running session', pickRunning, 'Choose an open ACP or terminal session, or enter project and name below') : null,
+      field('Project', projSel),
+      field('Session name', sessInp),
+      h('div', { class: 'full' }, h('label', { class: 'row', style: { color: 'var(--fg)' } }, tagSender, 'Prefix incoming messages with [from: <sender>] (from X-TermClaw-Sender header, fallback token name)'))),
+    okText: ep ? 'Save' : 'Add',
+    onOk: async () => {
+      const slug = slugInp.value.trim().replace(/^\/+|\/+$/g, '');
+      if (!slug || !/^[a-zA-Z0-9._-]+$/.test(slug)) {
+        toast('Sub-path may only contain letters, digits, ".", "_" and "-"', { error: true });
+        return false;
+      }
+      if (list.some((x) => x.path === slug && (!ep || x.id !== ep.id))) {
+        toast(`Endpoint /mcp/${slug} already exists`, { error: true });
+        return false;
+      }
+      const projectId = projSel.value;
+      const session = sessInp.value.trim();
+      if (!projectId || !session) {
+        toast('Choose a project and session name', { error: true });
+        return false;
+      }
+      const item = {
+        id: ep ? ep.id : (crypto.randomUUID ? crypto.randomUUID() : String(Date.now())),
+        path: slug,
+        projectId,
+        session,
+        tagSender: tagSender.checked,
+      };
+      const next = ep ? list.map((x) => (x.id === ep.id ? item : x)) : [...list, item];
+      await saveList(next);
+    },
+  });
 }
 
 // OAuth sign-in for web clients (claude.ai cannot send a fixed Authorization header).

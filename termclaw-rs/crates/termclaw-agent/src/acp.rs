@@ -418,6 +418,12 @@ impl AcpSession {
                     .flatten();
                 bin = found.unwrap_or(cmd);
             }
+            #[cfg(not(windows))]
+            let unix_path = {
+                let path_env = tokio::task::spawn_blocking(local_unix_path).await.unwrap_or_default();
+                bin = resolve_local_bin(&bin, &path_env);
+                Some(path_env)
+            };
             // Bare command names on Windows may be .cmd/.ps1 shims: start them through the shell.
             let via_shell = IS_WIN && !bin.to_lowercase().ends_with(".exe");
             let mut spec = if via_shell {
@@ -427,6 +433,10 @@ impl AcpSession {
             } else {
                 Spec::new(bin, def.args.clone())
             };
+            #[cfg(not(windows))]
+            if let Some(p) = unix_path.filter(|p| !p.is_empty()) {
+                spec = spec.with_env(Some(vec![("PATH".into(), p)]));
+            }
             spec.cwd = Some(cwd);
             return Ok(spec);
         }
@@ -1615,9 +1625,104 @@ impl Session for AcpSession {
     }
 }
 
+/// Enriched `PATH` for local Unix ACP spawns: macOS/Linux GUI apps inherit a minimal `PATH`
+/// (`/usr/bin:/bin:/usr/sbin:/sbin`) and miss user-installed CLIs like `~/.local/bin/copilot`
+/// or Homebrew tools. Cached once per process.
+#[cfg(not(windows))]
+fn local_unix_path() -> String {
+    static CACHED: OnceLock<String> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
+            let login_path = std::process::Command::new(&shell)
+                .args(["-lc", "printf '@@PATH=%s@@' \"$PATH\""])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .ok()
+                .and_then(|o| {
+                    let out = String::from_utf8_lossy(&o.stdout);
+                    let start = out.find("@@PATH=")? + 7;
+                    let end = out[start..].find("@@")? + start;
+                    Some(out[start..end].to_string())
+                })
+                .unwrap_or_default();
+            let current = std::env::var("PATH").unwrap_or_default();
+            let home = connect::home();
+            let extras = [
+                home.join(".local/bin").to_string_lossy().to_string(),
+                home.join(".opencode/bin").to_string_lossy().to_string(),
+                home.join(".cargo/bin").to_string_lossy().to_string(),
+                home.join(".npm-global/bin").to_string_lossy().to_string(),
+                "/opt/homebrew/bin".into(),
+                "/opt/homebrew/sbin".into(),
+                "/usr/local/bin".into(),
+                "/usr/bin".into(),
+                "/bin".into(),
+                "/usr/sbin".into(),
+                "/sbin".into(),
+            ];
+            merge_unix_paths(&[login_path.as_str(), current.as_str()], &extras)
+        })
+        .clone()
+}
+
+#[cfg(not(windows))]
+fn merge_unix_paths(sources: &[&str], extras: &[String]) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for src in sources {
+        for part in src.split(':') {
+            let p = part.trim();
+            if !p.is_empty() && seen.insert(p.to_string()) {
+                out.push(p.to_string());
+            }
+        }
+    }
+    for part in extras {
+        let p = part.trim();
+        if !p.is_empty() && seen.insert(p.to_string()) {
+            out.push(p.to_string());
+        }
+    }
+    out.join(":")
+}
+
+/// Resolves a bare command name against `path_env` (or expands `~` for explicit paths).
+#[cfg(not(windows))]
+fn resolve_local_bin(cmd: &str, path_env: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    if cmd.contains('/') {
+        return connect::expand_home(cmd).to_string_lossy().to_string();
+    }
+    for dir in path_env.split(':').filter(|d| !d.is_empty()) {
+        let cand = std::path::Path::new(dir).join(cmd);
+        if let Ok(meta) = std::fs::metadata(&cand) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
+                return cand.to_string_lossy().to_string();
+            }
+        }
+    }
+    cmd.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_path_resolution() {
+        let merged = merge_unix_paths(&["/a:/b:/a", "/b:/c"], &["/c".into(), "/d".into()]);
+        assert_eq!(merged, "/a:/b:/c:/d");
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("copilot");
+        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path_env = format!("/nonexistent:{}", dir.path().display());
+        assert_eq!(resolve_local_bin("copilot", &path_env), bin.to_string_lossy());
+        assert_eq!(resolve_local_bin("definitely-missing-bin", &path_env), "definitely-missing-bin");
+    }
 
     #[test]
     fn content_and_tools() {
