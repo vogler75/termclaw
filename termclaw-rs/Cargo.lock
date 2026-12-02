@@ -5147,7 +5147,7 @@ dependencies = [
 
 [[package]]
 name = "termclaw-agent"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5165,7 +5165,7 @@ dependencies = [
 
 [[package]]
 name = "termclaw-app"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "arboard",
  "png 0.17.16",
@@ -5183,7 +5183,7 @@ dependencies = [
 
 [[package]]
 name = "termclaw-coding-agents"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5197,7 +5197,7 @@ dependencies = [
 
 [[package]]
 name = "termclaw-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -5230,7 +5230,7 @@ dependencies = [
 
 [[package]]
 name = "termclaw-docker"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "bytes",
  "chrono",
@@ -5247,7 +5247,7 @@ dependencies = [
 
 [[package]]
 name = "termclaw-files"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -5259,7 +5259,7 @@ dependencies = [
 
 [[package]]
 name = "termclaw-git"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "chrono",
  "futures",
@@ -5274,7 +5274,7 @@ dependencies = [
 
 [[package]]
 name = "termclaw-hosts"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "futures",
  "serde",
@@ -5286,7 +5286,7 @@ dependencies = [
 
 [[package]]
 name = "termclaw-mcp"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -5310,7 +5310,7 @@ dependencies = [
 
 [[package]]
 name = "termclaw-mcp-stdio"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "axum",
  "futures",
@@ -5321,7 +5321,7 @@ dependencies = [
 
 [[package]]
 name = "termclaw-modules"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -5340,7 +5340,7 @@ dependencies = [
 
 [[package]]
 name = "termclaw-monitor"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "regex",
  "serde",
@@ -5352,7 +5352,7 @@ dependencies = [
 
 [[package]]
 name = "termclaw-opencode"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "base64 0.22.1",
  "rand 0.8.8",
@@ -5366,7 +5366,7 @@ dependencies = [
 
 [[package]]
 name = "termclaw-schedules"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "chrono",
  "futures",
@@ -5381,7 +5381,7 @@ dependencies = [
 
 [[package]]
 name = "termclawd"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "serde_json",
  "termclaw-core",

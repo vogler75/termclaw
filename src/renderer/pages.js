@@ -557,14 +557,83 @@ export function renderMcp(ctx, main) {
         perm('allowCreateDirectory', 'create_directory: create directories in the workspace folder'),
         perm('allowCreateProject', 'create_project: create projects')),
       h('p', { class: 'muted' }, 'Read tools: list_projects, list_sessions, read_output, wait_until_idle, wait_for_any_idle, list_hosts, find_free_host. Resources: session://<project>/<name>/status (subscribable). Orchestrator sessions are never a tool target.')),
-    h('div', { class: 'card' },
-      h('h2', null, 'Connect a client'),
-      h('p', null, 'claude.ai (web, desktop, mobile): turn on OAuth sign-in above, then Customize → Connectors → Add custom connector with the public URL ', h('code', null, cfg.publicUrl || 'https://<your host>/mcp'), '. Built-in mode: leave the OAuth client fields empty and approve the sign-in in this app. External provider: enter its client id under Advanced settings if it has no automatic registration.'),
-      h('p', null, 'Claude Code (HTTP):'),
-      h('pre', { class: 'secret' }, `claude mcp add --transport http termclaw ${localUrl} --header "Authorization: Bearer <token>"`),
-      h('p', null, 'Clients that only support stdio (e.g. Claude Desktop) via the bridge:'),
-      h('pre', { class: 'secret' }, JSON.stringify({ mcpServers: { termclaw: { command: S.stdioBridge || 'termclaw-mcp-stdio', args: [localUrl], env: { TERMCLAW_MCP_TOKEN: '<token>' } } } }, null, 2))));
+    connectClientCard(ctx, localUrl));
   renderTokens();
+}
+
+function connectClientCard(ctx, localUrl) {
+  const { S, call } = ctx;
+  const cfg = S.config.settings.mcp || {};
+  const endpoints = [...(Array.isArray(cfg.endpoints) ? cfg.endpoints : [])]
+    .sort((a, b) => String(a.path || '').localeCompare(String(b.path || ''), undefined, { numeric: true, sensitivity: 'base' }));
+
+  const clientSel = h('select', null,
+    h('option', { value: 'claude' }, 'Claude Code'),
+    h('option', { value: 'copilot' }, 'GitHub Copilot CLI'),
+    h('option', { value: 'opencode' }, 'OpenCode'),
+    h('option', { value: 'agy' }, 'Antigravity CLI (agy)'),
+    h('option', { value: 'stdio' }, 'Stdio bridge (Claude Desktop, …)'));
+
+  const epSel = endpoints.length
+    ? h('select', null,
+        h('option', { value: '' }, 'Global (/mcp)'),
+        endpoints.map((ep) => h('option', { value: ep.path }, `/mcp/${ep.path}`)))
+    : null;
+
+  const hint = h('p', { class: 'muted', style: { margin: '8px 0 6px' } });
+  const pre = h('pre', { class: 'secret' });
+
+  const renderSnippet = () => {
+    const client = clientSel.value;
+    const slug = epSel ? epSel.value : '';
+    const scoped = !!slug;
+    const name = slug || 'termclaw';
+    const url = slug ? `${localUrl}/${slug}` : localUrl;
+    const senderHdr = scoped ? ' --header "X-TermClaw-Sender: <client-name>"' : '';
+    const headers = scoped
+      ? { Authorization: 'Bearer <token>', 'X-TermClaw-Sender': '<client-name>' }
+      : { Authorization: 'Bearer <token>' };
+
+    let text = '';
+    let note = '';
+    if (client === 'claude') {
+      note = 'Run in a terminal to register the HTTP MCP server in Claude Code:';
+      text = `claude mcp add --transport http ${name} ${url} --header "Authorization: Bearer <token>"${senderHdr}`;
+    } else if (client === 'copilot') {
+      note = 'Run in a terminal to register the HTTP MCP server in GitHub Copilot CLI (~/.copilot/mcp-config.json):';
+      text = `copilot mcp add --transport http --header "Authorization: Bearer <token>"${senderHdr} ${name} ${url}`;
+    } else if (client === 'opencode') {
+      note = 'Add to opencode.json (or ~/.config/opencode/opencode.json; v1 uses "mcp" instead of "mcp.servers"), or run "opencode mcp add":';
+      text = JSON.stringify({ mcp: { servers: { [name]: { type: 'remote', url, headers } } } }, null, 2);
+    } else if (client === 'agy') {
+      note = 'Run in a terminal to register the HTTP MCP server in Antigravity CLI (flags must come before the server name):';
+      text = `agy mcp add --type http --header "Authorization: Bearer <token>"${senderHdr} ${name} ${url}`;
+    } else {
+      note = 'For clients that only support stdio (e.g. Claude Desktop), using the bundled bridge:';
+      const env = scoped
+        ? { TERMCLAW_MCP_TOKEN: '<token>', TERMCLAW_MCP_SENDER: '<client-name>' }
+        : { TERMCLAW_MCP_TOKEN: '<token>' };
+      text = JSON.stringify({ mcpServers: { [name]: { command: S.stdioBridge || 'termclaw-mcp-stdio', args: [url], env } } }, null, 2);
+    }
+    hint.textContent = note;
+    pre.textContent = text;
+  };
+
+  clientSel.addEventListener('change', renderSnippet);
+  if (epSel) epSel.addEventListener('change', renderSnippet);
+  renderSnippet();
+
+  return h('div', { class: 'card' },
+    h('div', { class: 'row' },
+      h('h2', { style: { margin: 0 } }, 'Connect a client'),
+      h('div', { class: 'spacer' }),
+      h('button', { onclick: () => { call('copy', pre.textContent); toast('Copied'); } }, 'Copy')),
+    h('p', { style: { marginTop: '10px' } }, 'claude.ai (web, desktop, mobile): turn on OAuth sign-in above, then Customize → Connectors → Add custom connector with the public URL ', h('code', null, cfg.publicUrl || 'https://<your host>/mcp'), '. Built-in mode: leave the OAuth client fields empty and approve the sign-in in this app. External provider: enter its client id under Advanced settings if it has no automatic registration.'),
+    h('div', { class: 'form' },
+      field('Client', clientSel),
+      epSel ? field('Endpoint', epSel) : null),
+    hint,
+    pre);
 }
 
 // Session-scoped MCP endpoints (/mcp/<slug> -> one chosen ACP or terminal session).
@@ -615,10 +684,16 @@ function endpointsCard(ctx, localUrl) {
 
 function editEndpoint(ctx, ep, localUrl, list, saveList) {
   const { S } = ctx;
-  const projects = S.config.projects || [];
-  const running = [...S.sessions.values()];
+  const cmp = (a, b) => String(a || '').localeCompare(String(b || ''), undefined, { numeric: true, sensitivity: 'base' });
+  const projects = [...(S.config.projects || [])].sort((a, b) => cmp(a.name, b.name));
+  const running = [...S.sessions.values()].sort((a, b) => {
+    const pa = ctx.project(a.projectId);
+    const pb = ctx.project(b.projectId);
+    return cmp(pa ? pa.name : a.projectId, pb ? pb.name : b.projectId) || cmp(a.name, b.name);
+  });
   const slugInp = h('input', { value: ep ? ep.path : '', placeholder: 'e.g. orchestrator or myxyz' });
   const projSel = h('select', null,
+    h('option', { value: '', selected: !ep || !ep.projectId }, 'All projects…'),
     projects.map((p) => h('option', { value: p.id, selected: ep ? ep.projectId === p.id : false }, p.name)));
   const sessInp = h('input', { value: ep ? ep.session : '', placeholder: 'Session name, e.g. agent or shell-1' });
   const tagSender = h('input', { type: 'checkbox', checked: ep ? ep.tagSender !== false : true });
@@ -635,29 +710,37 @@ function editEndpoint(ctx, ep, localUrl, list, saveList) {
         onchange: (e) => {
           const s = running.find((x) => x.id === e.target.value);
           if (!s) return;
+          const changedProj = projSel.value !== s.projectId;
           projSel.value = s.projectId;
           sessInp.value = s.name;
+          if (changedProj) fillRunning();
         },
-      },
-      h('option', { value: '' }, 'Pick a running session…'),
-      running.map((s) => {
-        const p = ctx.project(s.projectId);
-        return h('option', { value: s.id, selected: ep && ep.projectId === s.projectId && ep.session === s.name }, `${p ? p.name : s.projectId} / ${s.name} (${s.kind})`);
-      }))
+      })
     : null;
 
-  if (!ep && running.length && !sessInp.value) {
-    projSel.value = running[0].projectId;
-    sessInp.value = running[0].name;
-  }
+  const fillRunning = () => {
+    if (!pickRunning) return;
+    const pid = projSel.value;
+    const filtered = pid ? running.filter((s) => s.projectId === pid) : running;
+    clear(pickRunning);
+    pickRunning.appendChild(h('option', { value: '' }, filtered.length ? 'Pick a running session…' : 'No running sessions in this project'));
+    for (const s of filtered) {
+      const p = ctx.project(s.projectId);
+      const label = pid ? `${s.name} (${s.kind})` : `${p ? p.name : s.projectId} / ${s.name} (${s.kind})`;
+      const selected = (!pid || pid === s.projectId) && sessInp.value.trim() === s.name && (pid || (ep && ep.projectId === s.projectId));
+      pickRunning.appendChild(h('option', { value: s.id, selected }, label));
+    }
+  };
+  projSel.addEventListener('change', fillRunning);
+  fillRunning();
 
   modal({
     title: ep ? `Edit endpoint /mcp/${ep.path}` : 'New session endpoint',
     width: '540px',
     body: h('div', { class: 'form' },
       field('Sub-path', slugInp, preview),
-      pickRunning ? field('Running session', pickRunning, 'Choose an open ACP or terminal session, or enter project and name below') : null,
       field('Project', projSel),
+      pickRunning ? field('Running session', pickRunning, 'Shows sessions of the selected project, or all running sessions when no project is selected') : null,
       field('Session name', sessInp),
       h('div', { class: 'full' }, h('label', { class: 'row', style: { color: 'var(--fg)' } }, tagSender, 'Prefix incoming messages with [from: <sender>] (from X-TermClaw-Sender header, fallback token name)'))),
     okText: ep ? 'Save' : 'Add',
