@@ -21,6 +21,7 @@ pub const MODULES: &[Module] = &[
     termclaw_agent::register,
     termclaw_mcp::register,
     termclaw_schedules::register,
+    termclaw_remotes::register,
 ];
 
 /// Phase 6 rollback safety: before the Rust build touches `config.json` for the first time, keep a
@@ -120,6 +121,7 @@ pub fn start_servers(core: &Arc<Core>) -> Value {
     } else if let Some(e) = st.get("error").and_then(Value::as_str).filter(|e| !e.is_empty()) {
         eprintln!("[termclaw] Web UI: {e}");
     }
+    termclaw_remotes::start_all(core);
     st
 }
 

@@ -4,6 +4,9 @@
 //! The server runs on its own tokio runtime so it can be (re)started from synchronous hooks
 //! (`web:restart`) and from the Tauri setup without a caller-provided runtime.
 use crate::core::{Core, WebStatus};
+use crate::events::Event;
+use crate::sessions;
+use crate::store::HOSTS_PROJECT_ID;
 use crate::util;
 use axum::body::{to_bytes, Body};
 use axum::extract::{Request, State};
@@ -12,7 +15,8 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use futures::StreamExt;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -391,15 +395,427 @@ fn redirect_with_cookie(tok: &str) -> Response {
     r
 }
 
-fn is_authed(headers: &HeaderMap, tok: &str) -> bool {
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AuthScope {
+    Full,
+    Scoped { share_id: String },
+}
+
+#[derive(Clone, Debug)]
+struct SharePolicy {
+    all_projects: bool,
+    project_ids: HashSet<String>,
+    allow_edit_project: bool,
+}
+
+impl SharePolicy {
+    fn from_core(core: &Core, share_id: &str) -> Option<Self> {
+        let st = core.store();
+        let sh = st.get_remote_share(share_id)?;
+        let all_projects = util::truthy(util::get(sh, "allProjects"));
+        let allow_edit_project = util::truthy(util::get(sh, "allowEditProject"));
+        let project_ids: HashSet<String> = util::get(sh, "projectIds")
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        Some(SharePolicy { all_projects, project_ids, allow_edit_project })
+    }
+
+    fn allows_project(&self, core: &Core, pid: &str) -> bool {
+        if pid.is_empty() || pid == HOSTS_PROJECT_ID {
+            return false;
+        }
+        if self.all_projects {
+            core.store().get_project(pid).is_some()
+        } else {
+            self.project_ids.contains(pid) && core.store().get_project(pid).is_some()
+        }
+    }
+}
+
+fn authenticate(core: &Core, headers: &HeaderMap, tok: &str) -> Option<AuthScope> {
     let h = |n: header::HeaderName| headers.get(n).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let auth = h(header::AUTHORIZATION);
     if let Some(b) = auth.strip_prefix("Bearer ") {
-        if safe_equal(b.trim(), tok) {
-            return true;
+        let b = b.trim();
+        if safe_equal(b, tok) {
+            return Some(AuthScope::Full);
+        }
+        if !b.is_empty() {
+            let digest = crate::api::hash_share_token(b);
+            let st = core.store();
+            for sh in st.remote_shares() {
+                if safe_equal(&digest, util::s(sh, "hash")) {
+                    return Some(AuthScope::Scoped { share_id: util::s(sh, "id").to_string() });
+                }
+            }
         }
     }
-    parse_cookies(&h(header::COOKIE)).into_iter().find(|(k, _)| k == COOKIE_NAME).is_some_and(|(_, v)| safe_equal(&v, tok))
+    if parse_cookies(&h(header::COOKIE)).into_iter().find(|(k, _)| k == COOKIE_NAME).is_some_and(|(_, v)| safe_equal(&v, tok)) {
+        return Some(AuthScope::Full);
+    }
+    None
+}
+
+fn referenced_host_ids(projects: &[Value]) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for p in projects {
+        let hid = util::s(p, "hostId");
+        if !hid.is_empty() {
+            ids.insert(hid.to_string());
+        }
+        if let Some(arr) = util::get(p, "hosts").as_array() {
+            for x in arr {
+                if let Some(s) = x.as_str().filter(|s| !s.is_empty()) {
+                    ids.insert(s.to_string());
+                }
+            }
+        }
+        if let Some(arr) = util::get(p, "terminals").as_array() {
+            for t in arr {
+                let th = util::s(t, "hostId");
+                if !th.is_empty() {
+                    ids.insert(th.to_string());
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn filter_catalog(core: &Core, mut catalog: Value, policy: &SharePolicy) -> Value {
+    let projects: Vec<Value> = catalog["projects"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| policy.allows_project(core, util::s(p, "id")))
+        .collect();
+    let allowed_pids: HashSet<String> = projects.iter().map(|p| util::s(p, "id").to_string()).collect();
+    let host_ids = referenced_host_ids(&projects);
+    let hosts: Vec<Value> = catalog["hosts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|h| host_ids.contains(util::s(h, "id")))
+        .collect();
+    let sess: Vec<Value> = catalog["sessions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| allowed_pids.contains(util::s(s, "projectId")))
+        .collect();
+    let forwards = catalog["forwards"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter(|(k, _)| allowed_pids.contains(k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<Map<String, Value>>()
+        })
+        .map(Value::Object)
+        .unwrap_or_else(|| json!({}));
+    catalog["projects"] = Value::Array(projects);
+    catalog["hosts"] = Value::Array(hosts);
+    catalog["sessions"] = Value::Array(sess);
+    catalog["forwards"] = forwards;
+    catalog["scoped"] = json!(true);
+    catalog["allowEditProject"] = json!(policy.allow_edit_project);
+    catalog
+}
+
+fn filter_state(core: &Core, mut st: Value, policy: &SharePolicy) -> Value {
+    let projects: Vec<Value> = st["config"]["projects"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| policy.allows_project(core, util::s(p, "id")))
+        .collect();
+    let allowed_pids: HashSet<String> = projects.iter().map(|p| util::s(p, "id").to_string()).collect();
+    let host_ids = referenced_host_ids(&projects);
+    let hosts: Vec<Value> = st["config"]["hosts"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|h| host_ids.contains(util::s(h, "id")))
+        .collect();
+    st["config"] = json!({
+        "version": 1,
+        "projects": projects,
+        "hosts": hosts,
+        "settings": {},
+    });
+    st["sessions"] = Value::Array(
+        st["sessions"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| allowed_pids.contains(util::s(s, "projectId")))
+            .collect(),
+    );
+    st["forwards"] = st["forwards"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter(|(k, _)| allowed_pids.contains(k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<Map<String, Value>>()
+        })
+        .map(Value::Object)
+        .unwrap_or_else(|| json!({}));
+    st["hosts"] = json!([]);
+    st["tokens"] = json!([]);
+    st["orchestrators"] = json!([]);
+    st["schedules"] = json!([]);
+    st["remotes"] = json!([]);
+    st["web"] = json!({});
+    st["mcp"] = json!({});
+    st
+}
+
+fn check_scoped_session(core: &Core, policy: &SharePolicy, sid: &str) -> Result<(), String> {
+    let Some(sess) = sessions::manager(core).get(sid) else {
+        return Err("Session not found or not shared".into());
+    };
+    if !policy.allows_project(core, &sess.base().project_id) {
+        return Err("Forbidden: session does not belong to a shared project".into());
+    }
+    Ok(())
+}
+
+fn check_scoped_api(core: &Core, policy: &SharePolicy, method: &str, args: &[Value]) -> Result<(), String> {
+    let arg_str = |i: usize| args.get(i).and_then(Value::as_str).unwrap_or("");
+    match method {
+        "remoteCatalog" | "getState" | "methods" | "acpAgents" | "agentsList" | "agentsTools" | "dockerLogsStop" => Ok(()),
+        "openSession"
+        | "startAll"
+        | "disconnectProject"
+        | "reconnectProject"
+        | "setLayout"
+        | "gitRepos"
+        | "gitState"
+        | "gitDiff"
+        | "gitCommitInfo"
+        | "gitCommitDiff"
+        | "gitStashShow"
+        | "gitPrStatus"
+        | "gitPrList"
+        | "gitAction"
+        | "dockerWatch"
+        | "dockerUnwatch"
+        | "dockerRefresh"
+        | "dockerBulk"
+        | "dockerPrune"
+        | "dockerLogs"
+        | "dockerShell"
+        | "monitorWatch"
+        | "monitorUnwatch"
+        | "monitorRefresh"
+        | "filesList"
+        | "filesRead"
+        | "filesWrite"
+        | "filesExists"
+        | "filesMkdir"
+        | "filesPutBase64"
+        | "filesGetBase64"
+        | "agentsDetect"
+        | "agentsInstall"
+        | "agentsDeploy"
+        | "agentsUpdateSkillsAndDeploy"
+        | "apmAction" => {
+            let raw = arg_str(0);
+            let pid = raw.split('@').next().unwrap_or("");
+            if !policy.allows_project(core, pid) {
+                return Err("Forbidden: project is not shared by this token".into());
+            }
+            if method == "agentsInstall" {
+                let sid = arg_str(2);
+                if !sid.is_empty() {
+                    check_scoped_session(core, policy, sid)?;
+                }
+            }
+            Ok(())
+        }
+        "tmuxList" | "tmuxKill" => {
+            let pid = match args.first() {
+                Some(Value::String(s)) => s.as_str(),
+                Some(Value::Object(m)) => {
+                    if m.get("hostId").and_then(Value::as_str).is_some_and(|h| !h.is_empty()) {
+                        return Err("Forbidden: standalone host tmux is not shared".into());
+                    }
+                    m.get("projectId").and_then(Value::as_str).unwrap_or("")
+                }
+                _ => "",
+            };
+            if !policy.allows_project(core, pid) {
+                return Err("Forbidden: project is not shared by this token".into());
+            }
+            Ok(())
+        }
+        "saveProject" => {
+            if !policy.allow_edit_project {
+                return Err("Forbidden: this share token is read-only for project settings".into());
+            }
+            let pid = args.first().map(|v| util::s(v, "id")).unwrap_or("");
+            if !policy.allows_project(core, pid) {
+                return Err("Forbidden: project is not shared by this token".into());
+            }
+            Ok(())
+        }
+        "closeSession"
+        | "renameSession"
+        | "setSessionFlags"
+        | "write"
+        | "resize"
+        | "reconnect"
+        | "disconnect"
+        | "serialize"
+        | "runCommand"
+        | "moveSession"
+        | "moveSessionTo"
+        | "filesDropTarget"
+        | "agentSend"
+        | "agentMessages"
+        | "agentInterrupt"
+        | "agentRefreshModel"
+        | "agentLog"
+        | "agentLogin"
+        | "agentSetApproval"
+        | "agentSetOption"
+        | "agentPermission"
+        | "agentQuestionReply"
+        | "agentQuestionReject"
+        | "agentSlashCommands"
+        | "agentRunSlash"
+        | "agentModels"
+        | "agentSetModel" => {
+            check_scoped_session(core, policy, arg_str(0))?;
+            if method == "moveSessionTo" {
+                let before = arg_str(1);
+                if !before.is_empty() {
+                    check_scoped_session(core, policy, before)?;
+                }
+            }
+            Ok(())
+        }
+        "setActive" => {
+            let sid = arg_str(0);
+            if !sid.is_empty() {
+                check_scoped_session(core, policy, sid)?;
+            }
+            Ok(())
+        }
+        _ => Err(format!("Forbidden: method {method} is not allowed for scoped share tokens")),
+    }
+}
+
+/// Filters one SSE event for a scoped share token.
+/// `None` means the share token was revoked (close stream); `Some(None)` drops the event; `Some(Some(ev))` emits it.
+fn filter_sse_event(core: &Core, share_id: &str, ev: Event, allowed_sessions: &mut HashSet<String>) -> Option<Option<Event>> {
+    let policy = SharePolicy::from_core(core, share_id)?;
+    match ev.channel.as_str() {
+        "session:opened" | "session:updated" => {
+            let pid = util::s(&ev.payload, "projectId");
+            let sid = util::s(&ev.payload, "id");
+            if policy.allows_project(core, pid) {
+                if !sid.is_empty() {
+                    allowed_sessions.insert(sid.to_string());
+                }
+                Some(Some(ev))
+            } else {
+                Some(None)
+            }
+        }
+        "session:closed" => {
+            let pid = util::s(&ev.payload, "projectId");
+            let sid = util::s(&ev.payload, "id");
+            let was = allowed_sessions.remove(sid);
+            if was || policy.allows_project(core, pid) {
+                Some(Some(ev))
+            } else {
+                Some(None)
+            }
+        }
+        "sessions:reordered" | "docker:update" | "monitor:update" => {
+            let pid = util::s(&ev.payload, "projectId");
+            if policy.allows_project(core, pid) {
+                Some(Some(ev))
+            } else {
+                Some(None)
+            }
+        }
+        "session:data"
+        | "session:status"
+        | "agent:messages"
+        | "agent:live"
+        | "agent:permission"
+        | "agent:question"
+        | "agent:log" => {
+            let sid = util::s(&ev.payload, "id");
+            if allowed_sessions.contains(sid) {
+                Some(Some(ev))
+            } else {
+                Some(None)
+            }
+        }
+        "docker:logs" => Some(Some(ev)),
+        "forwards:status" => {
+            let filtered = ev
+                .payload
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .filter(|(k, _)| policy.allows_project(core, k))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect::<Map<String, Value>>()
+                })
+                .map(Value::Object)
+                .unwrap_or_else(|| json!({}));
+            Some(Some(Event { channel: ev.channel, payload: filtered }))
+        }
+        "config:changed" => {
+            // Re-sync allowed session ids in case projectIds on this share changed.
+            allowed_sessions.clear();
+            for s in sessions::manager(core).list(None) {
+                if policy.allows_project(core, &s.base().project_id) {
+                    allowed_sessions.insert(s.base().id.clone());
+                }
+            }
+            let projects: Vec<Value> = ev.payload["projects"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| policy.allows_project(core, util::s(p, "id")))
+                .collect();
+            let host_ids = referenced_host_ids(&projects);
+            let hosts: Vec<Value> = ev.payload["hosts"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|h| host_ids.contains(util::s(h, "id")))
+                .collect();
+            Some(Some(Event {
+                channel: ev.channel,
+                payload: json!({
+                    "projects": projects,
+                    "hosts": hosts,
+                    "scoped": true,
+                    "allowEditProject": policy.allow_edit_project,
+                }),
+            }))
+        }
+        _ => Some(None),
+    }
 }
 
 fn query_get(q: &str, name: &str) -> Option<String> {
@@ -448,11 +864,15 @@ async fn handle(State(ctx): State<Ctx>, req: Request) -> Response {
             .into_response();
     }
 
-    if !is_authed(req.headers(), &tok) {
+    let Some(scope) = authenticate(&core, req.headers(), &tok) else {
         if path == "/api" || path == "/events" {
             return json_resp(StatusCode::UNAUTHORIZED, json!({"error": "Authentication required"}));
         }
         return html(StatusCode::OK, login_html(""));
+    };
+
+    if matches!(scope, AuthScope::Scoped { .. }) && path != "/api" && path != "/events" {
+        return json_resp(StatusCode::FORBIDDEN, json!({"error": "Scoped share tokens can only access /api and /events"}));
     }
 
     let assets = server(&core).assets.lock().unwrap().clone();
@@ -480,17 +900,54 @@ async fn handle(State(ctx): State<Ctx>, req: Request) -> Response {
 
     if method == Method::GET && path == "/events" {
         let rx = core.events.subscribe();
-        drop(core);
         let mut shutdown = ctx.shutdown.clone();
-        let first = futures::stream::once(async { Ok::<_, std::convert::Infallible>(SseEvent::default().comment("connected")) });
-        let events = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(|r| async move {
-            let ev = r.ok()?;
-            let line = json!({"channel": ev.channel, "payload": ev.payload}).to_string();
-            Some(Ok(SseEvent::default().data(line)))
-        });
-        let stream = first.chain(events).take_until(async move {
-            let _ = shutdown.wait_for(|v| *v).await;
-        });
+        let core_weak = ctx.core.clone();
+        let mut allowed_sessions = HashSet::new();
+        if let AuthScope::Scoped { ref share_id } = scope {
+            let Some(policy) = SharePolicy::from_core(&core, share_id) else {
+                return json_resp(StatusCode::UNAUTHORIZED, json!({"error": "Share token revoked"}));
+            };
+            for s in sessions::manager(&core).list(None) {
+                if policy.allows_project(&core, &s.base().project_id) {
+                    allowed_sessions.insert(s.base().id.clone());
+                }
+            }
+        }
+        drop(core);
+        let stream = async_stream::stream! {
+            yield Ok::<_, std::convert::Infallible>(SseEvent::default().comment("connected"));
+            let mut rx = tokio_stream::wrappers::BroadcastStream::new(rx);
+            loop {
+                if *shutdown.borrow() {
+                    break;
+                }
+                let next_ev = tokio::select! {
+                    r = shutdown.changed() => {
+                        if r.is_err() || *shutdown.borrow() {
+                            None
+                        } else {
+                            continue;
+                        }
+                    }
+                    item = rx.next() => item,
+                };
+                let Some(res) = next_ev else { break };
+                let Ok(ev) = res else { continue };
+                let ev = match &scope {
+                    AuthScope::Full => ev,
+                    AuthScope::Scoped { share_id } => {
+                        let Some(c) = core_weak.upgrade() else { break };
+                        match filter_sse_event(&c, share_id, ev, &mut allowed_sessions) {
+                            None => break,
+                            Some(None) => continue,
+                            Some(Some(filtered)) => filtered,
+                        }
+                    }
+                };
+                let line = json!({"channel": ev.channel, "payload": ev.payload}).to_string();
+                yield Ok(SseEvent::default().data(line));
+            }
+        };
         let mut r = Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(25)).text("ping")).into_response();
         let h = r.headers_mut();
         h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream; charset=utf-8"));
@@ -524,8 +981,27 @@ async fn handle(State(ctx): State<Ctx>, req: Request) -> Response {
             };
             return json_resp(StatusCode::NOT_FOUND, json!({"error": format!("Unknown API method {shown}")}));
         };
+        let scoped_policy = match &scope {
+            AuthScope::Full => None,
+            AuthScope::Scoped { share_id } => {
+                let Some(policy) = SharePolicy::from_core(&core, share_id) else {
+                    return json_resp(StatusCode::UNAUTHORIZED, json!({"error": "Share token revoked"}));
+                };
+                if let Err(e) = check_scoped_api(&core, &policy, &name, &args) {
+                    return json_resp(StatusCode::FORBIDDEN, json!({"error": e}));
+                }
+                Some(policy)
+            }
+        };
         return match crate::api::dispatch(&core, &name, args).await {
-            Ok(v) => json_resp(StatusCode::OK, json!({"result": v})),
+            Ok(v) => {
+                let v = match (&scoped_policy, name.as_str()) {
+                    (Some(policy), "remoteCatalog") => filter_catalog(&core, v, policy),
+                    (Some(policy), "getState") => filter_state(&core, v, policy),
+                    _ => v,
+                };
+                json_resp(StatusCode::OK, json!({"result": v}))
+            }
             Err(e) => json_resp(StatusCode::INTERNAL_SERVER_ERROR, json!({"error": e})),
         };
     }

@@ -158,6 +158,46 @@ pub fn normalize_host(h: &Value) -> Value {
     })
 }
 
+pub fn normalize_remote(r: &Value) -> Value {
+    let id = if truthy(get(r, "id")) { get(r, "id").clone() } else { Value::String(util::uid()) };
+    let url = util::s(r, "url").trim().trim_end_matches('/').to_string();
+    let name = if truthy(get(r, "name")) {
+        util::js_string(get(r, "name"))
+    } else if !url.is_empty() {
+        url.clone()
+    } else {
+        "Remote".into()
+    };
+    let enabled = r.get("enabled").is_none_or(truthy);
+    let insecure_tls = truthy(get(r, "insecureTls"));
+    let selected_projects = dedup_strings(get(r, "selectedProjects"), true);
+    let layouts = if get(r, "layouts").is_object() { get(r, "layouts").clone() } else { json!({}) };
+    json!({
+        "id": id,
+        "name": name,
+        "url": url,
+        "enabled": enabled,
+        "insecureTls": insecure_tls,
+        "selectedProjects": selected_projects,
+        "layouts": layouts,
+    })
+}
+
+pub fn normalize_remote_share(sh: &Value) -> Value {
+    let id = if truthy(get(sh, "id")) { get(sh, "id").clone() } else { Value::String(util::uid()) };
+    let name = if truthy(get(sh, "name")) { util::js_string(get(sh, "name")) } else { "Share".into() };
+    json!({
+        "id": id,
+        "name": name,
+        "hash": util::s(sh, "hash"),
+        "prefix": util::s(sh, "prefix"),
+        "projectIds": dedup_strings(get(sh, "projectIds"), true),
+        "allProjects": truthy(get(sh, "allProjects")),
+        "allowEditProject": truthy(get(sh, "allowEditProject")),
+        "createdAt": num_or(get(sh, "createdAt"), util::now_ms()),
+    })
+}
+
 fn arr_or_empty(v: &Value) -> Value {
     if truthy(v) {
         v.clone()
@@ -188,6 +228,8 @@ pub fn normalize(data: &Value) -> Value {
         "hostSessions": if get(d, "hostSessions").is_array() { get(d, "hostSessions").clone() } else { json!([]) },
         "hostLayout": spread(&json!({ "mode": "tabs", "active": null }), get(d, "hostLayout")),
         "projects": map_arr(get(d, "projects"), normalize_project),
+        "remotes": map_arr(get(d, "remotes"), normalize_remote),
+        "remoteShares": map_arr(get(d, "remoteShares"), normalize_remote_share),
         "tokens": arr_or_empty(get(d, "tokens")),
         "oauthClients": arr_or_empty(get(d, "oauthClients")),
         "oauthGrants": arr_or_empty(get(d, "oauthGrants")),
@@ -478,6 +520,13 @@ impl Store {
         if let Some(c) = self.data["credentials"].as_object_mut() {
             c.remove(&format!("project:{id}"));
         }
+        if let Some(shares) = self.data["remoteShares"].as_array_mut() {
+            for sh in shares {
+                if let Some(pids) = sh["projectIds"].as_array_mut() {
+                    pids.retain(|x| x.as_str() != Some(id));
+                }
+            }
+        }
         self.save();
     }
 
@@ -579,6 +628,70 @@ impl Store {
         self.save();
     }
 
+    // ---- remotes & remote shares
+
+    pub fn remotes(&self) -> &Vec<Value> {
+        self.data["remotes"].as_array().expect("remotes array")
+    }
+    fn remotes_mut(&mut self) -> &mut Vec<Value> {
+        self.data["remotes"].as_array_mut().expect("remotes array")
+    }
+    pub fn get_remote(&self, id: &str) -> Option<&Value> {
+        self.remotes().iter().find(|r| r["id"].as_str() == Some(id))
+    }
+    pub fn get_remote_mut(&mut self, id: &str) -> Option<&mut Value> {
+        self.remotes_mut().iter_mut().find(|r| r["id"].as_str() == Some(id))
+    }
+    pub fn save_remote(&mut self, r: &Value) -> Value {
+        let mut item = normalize_remote(&strip_secrets(r));
+        let id = item["id"].clone();
+        // Preserve existing per-project local layouts when caller does not send them.
+        if r.get("layouts").is_none() {
+            if let Some(prev) = self.get_remote(id.as_str().unwrap_or_default()) {
+                item["layouts"] = prev["layouts"].clone();
+            }
+        }
+        let arr = self.remotes_mut();
+        match arr.iter().position(|x| x["id"] == id) {
+            Some(i) => arr[i] = item.clone(),
+            None => arr.push(item.clone()),
+        }
+        self.save();
+        item
+    }
+    pub fn delete_remote(&mut self, id: &str) {
+        self.remotes_mut().retain(|r| r["id"].as_str() != Some(id));
+        if let Some(c) = self.data["credentials"].as_object_mut() {
+            c.remove(&format!("remote:{id}"));
+        }
+        self.save();
+    }
+
+    pub fn remote_shares(&self) -> &Vec<Value> {
+        self.data["remoteShares"].as_array().expect("remoteShares array")
+    }
+    fn remote_shares_mut(&mut self) -> &mut Vec<Value> {
+        self.data["remoteShares"].as_array_mut().expect("remoteShares array")
+    }
+    pub fn get_remote_share(&self, id: &str) -> Option<&Value> {
+        self.remote_shares().iter().find(|s| s["id"].as_str() == Some(id))
+    }
+    pub fn save_remote_share(&mut self, sh: &Value) -> Value {
+        let item = normalize_remote_share(sh);
+        let id = item["id"].clone();
+        let arr = self.remote_shares_mut();
+        match arr.iter().position(|x| x["id"] == id) {
+            Some(i) => arr[i] = item.clone(),
+            None => arr.push(item.clone()),
+        }
+        self.save();
+        item
+    }
+    pub fn delete_remote_share(&mut self, id: &str) {
+        self.remote_shares_mut().retain(|s| s["id"].as_str() != Some(id));
+        self.save();
+    }
+
     // ---- credentials
 
     /// Rewrites every secret blob (`credentials`, `mcpLibrary[].secrets`) with `f`, which returns
@@ -624,7 +737,7 @@ impl Store {
 
     pub fn export_json(&self) -> String {
         let mut rest = self.data.as_object().cloned().unwrap_or_default();
-        for k in ["tokens", "oauthClients", "oauthGrants", "credentials", "webToken"] {
+        for k in ["tokens", "oauthClients", "oauthGrants", "credentials", "webToken", "remoteShares"] {
             rest.remove(k);
         }
         let lib = rest.shift_remove("mcpLibrary").unwrap_or(json!([]));
@@ -648,7 +761,7 @@ impl Store {
         let parsed: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
         let mut incoming = normalize(&parsed);
         if merge {
-            for key in ["projects", "hosts", "orchestrators", "schedules"] {
+            for key in ["projects", "hosts", "orchestrators", "schedules", "remotes"] {
                 let items = incoming[key].as_array().cloned().unwrap_or_default();
                 let arr = self.data[key].as_array_mut().expect("array");
                 for it in items {
@@ -659,7 +772,7 @@ impl Store {
                 }
             }
         } else {
-            for k in ["tokens", "oauthClients", "oauthGrants", "credentials", "webToken"] {
+            for k in ["tokens", "oauthClients", "oauthGrants", "credentials", "webToken", "remoteShares"] {
                 incoming[k] = self.data[k].clone();
             }
             let local: Vec<(Value, Value)> = self.data["mcpLibrary"]
@@ -873,5 +986,52 @@ mod tests {
         assert_eq!(p["hostId"], "");
         assert_eq!(p["hosts"], json!(["k"]));
         assert_eq!(p["terminals"], json!([{"name": "t"}]));
+    }
+
+    #[test]
+    fn remotes_and_shares_roundtrip_and_export_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::new(dir.path());
+        s.save_project(&json!({"id": "p1", "name": "Alpha"}));
+        s.save_project(&json!({"id": "p2", "name": "Beta"}));
+        let sh = s.save_remote_share(&json!({
+            "id": "sh1",
+            "name": "Laptop",
+            "hash": "deadbeef",
+            "prefix": "tcr_12345678",
+            "projectIds": ["p1", "p2", "p1"],
+            "allProjects": false,
+            "allowEditProject": false,
+        }));
+        assert_eq!(sh["projectIds"], json!(["p1", "p2"]));
+        let rem = s.save_remote(&json!({
+            "id": "r1",
+            "name": "Home",
+            "url": "https://home.example:47901/",
+            "selectedProjects": ["p1", "p1"],
+        }));
+        assert_eq!(rem["url"], "https://home.example:47901");
+        assert_eq!(rem["selectedProjects"], json!(["p1"]));
+        s.set_credential("remote:r1", "enc:SECRET");
+
+        // Deleting a project prunes it from remoteShares.
+        s.delete_project("p2");
+        assert_eq!(s.get_remote_share("sh1").unwrap()["projectIds"], json!(["p1"]));
+
+        // Export strips remoteShares and credentials, keeps remotes.
+        let exported = s.export_json();
+        assert!(!exported.contains("remoteShares") && !exported.contains("deadbeef") && !exported.contains("enc:SECRET"));
+        assert!(exported.contains("\"r1\""));
+
+        // Import replace preserves local remoteShares.
+        s.import_json(r#"{"projects":[],"remotes":[{"id":"r2","url":"http://box:47901"}]}"#, false).unwrap();
+        assert!(s.get_remote_share("sh1").is_some());
+        assert_eq!(s.remotes().len(), 1);
+        assert_eq!(s.remotes()[0]["id"], "r2");
+
+        // Deleting a remote also removes its stored token credential.
+        s.set_credential("remote:r2", "enc:TOK2");
+        s.delete_remote("r2");
+        assert!(s.get_credential("remote:r2").is_empty());
     }
 }

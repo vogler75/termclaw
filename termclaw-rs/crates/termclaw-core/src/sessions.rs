@@ -537,12 +537,39 @@ impl TerminalSession {
 
     fn on_data(&self, data: &str, internal: bool) {
         let now = util::now_ms();
+        // On Windows, ConPTY (CreatePseudoConsole with PSEUDOCONSOLE_INHERIT_CURSOR) and PSReadLine
+        // send DSR (`\x1b[6n`) before rendering; background/unmounted tabs don't have an active
+        // xterm.js to answer it, which stalls OpenConsole and leaves restored tabs blank.
+        // Answer it directly from the backend vt100 mirror and strip it so xterm.js doesn't double-reply.
+        let mut dsr_replies: Vec<String> = vec![];
+        let mut cleaned: Option<String> = None;
         let decision = {
             let mut t = self.ts();
             if t.closed {
                 return;
             }
-            t.term.write(data);
+            if cfg!(windows) && !internal && data.contains("\x1b[6n") {
+                let mut rest = data;
+                let mut out = String::with_capacity(data.len());
+                while let Some(pos) = rest.find("\x1b[6n") {
+                    let before = &rest[..pos];
+                    if !before.is_empty() {
+                        t.term.write(before);
+                        out.push_str(before);
+                    }
+                    let (r, c) = t.term.cursor_position();
+                    dsr_replies.push(format!("\x1b[{};{}R", r + 1, c + 1));
+                    rest = &rest[pos + 4..];
+                }
+                if !rest.is_empty() {
+                    t.term.write(rest);
+                    out.push_str(rest);
+                }
+                cleaned = Some(out);
+            } else {
+                t.term.write(data);
+            }
+            let data = cleaned.as_deref().unwrap_or(data);
             t.raw.push_str(data);
             t.raw_offset += data.len();
             if t.raw.len() > RAW_LIMIT {
@@ -570,8 +597,14 @@ impl TerminalSession {
                 }
             }
         };
-        if let Some(core) = self.base.core() {
-            core.events.data(&self.base.id, data.to_string());
+        for reply in dsr_replies {
+            self.write(&reply, true);
+        }
+        let forward = cleaned.as_deref().unwrap_or(data);
+        if !forward.is_empty() {
+            if let Some(core) = self.base.core() {
+                core.events.data(&self.base.id, forward.to_string());
+            }
         }
         if let Some((status, reason)) = decision {
             self.base.state().last_output_at = now;
@@ -1152,7 +1185,8 @@ impl Sessions {
 
     pub fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
-        for sess in self.list(None) {
+        let all: Vec<SessionRef> = self.list.lock().unwrap().drain(..).collect();
+        for sess in all {
             sess.close(false);
         }
     }

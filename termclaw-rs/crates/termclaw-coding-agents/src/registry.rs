@@ -166,7 +166,7 @@ fn build() -> Vec<CodingAgent> {
         "",
     );
 
-    // --- GitHub Copilot CLI: ~/.copilot/mcp-config.json
+    // --- GitHub Copilot CLI: .mcp.json (project) and ~/.copilot/mcp-config.json (user)
     let copilot = json_agent(
         "copilot",
         "GitHub Copilot CLI",
@@ -176,7 +176,7 @@ fn build() -> Vec<CodingAgent> {
             "curl -fsSL https://gh.io/copilot-install | bash",
             "winget install --id GitHub.Copilot --exact --accept-source-agreements --accept-package-agreements --disable-interactivity",
         ),
-        (None, home(".copilot/mcp-config.json")),
+        (proj(".mcp.json"), home(".copilot/mcp-config.json")),
         (proj(".github/skills"), home(".copilot/skills")),
         Style::Json {
             key: mcp_servers,
@@ -193,7 +193,7 @@ fn build() -> Vec<CodingAgent> {
                 entry(vec![("type", Some(json!("http"))), ("url", val(&s["url"])), ("headers", ne(&s["headers"])), ("tools", Some(json!(["*"])))])
             },
         },
-        "MCP servers are global (~/.copilot/mcp-config.json); choose user scope to deploy them.",
+        "Project scope writes .mcp.json (passed automatically to Copilot ACP via --additional-mcp-config). User scope writes ~/.copilot/mcp-config.json.",
     );
 
     // --- pi (Earendil): MCP since 1.0

@@ -15,6 +15,7 @@ termclaw-mcp = { path = "../termclaw-mcp" }
 termclaw-hosts = { path = "../termclaw-hosts" }
 termclaw-schedules = { path = "../termclaw-schedules" }
 termclaw-agent = { path = "../termclaw-agent" }
+termclaw-remotes = { path = "../termclaw-remotes" }
 serde_json.workspace = true
 
 [dev-dependencies]

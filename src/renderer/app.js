@@ -10,13 +10,15 @@ import * as docker from './docker.js';
 import * as monitor from './monitor.js';
 import * as git from './git.js';
 import * as schedules from './schedules.js';
+import * as remotes from './remotes.js';
 import { hostLocalShells } from './host-shells.js';
 
 const call = (m, ...a) => window.termclaw.call(m, ...a);
 
 export const S = {
-  config: { projects: [], hosts: [], settings: {}, orchestrators: [] },
+  config: { projects: [], hosts: [], settings: {}, orchestrators: [], remoteShares: [] },
   sessions: new Map(),
+  remotes: [],
   hosts: [],
   forwards: {},
   mcp: {},
@@ -32,6 +34,7 @@ export const S = {
   orchId: null,
   active: {}, // projectId -> sessionId
   collapsed: new Set(),
+  collapsedRemotes: new Set(),
   agentMessages: new Map(),
   agentLive: new Map(),
   agentLog: new Map(),
@@ -44,7 +47,16 @@ const isMac = () => S.platform === 'darwin';
 // ---------- helpers ----------
 export const HOSTS_PROJECT_ID = '__hosts__';
 const hostsProject = () => ({ id: HOSTS_PROJECT_ID, name: 'Hosts', type: 'local', layout: S.config.hostLayout || { mode: 'tabs' } });
-export const project = (id) => (id === HOSTS_PROJECT_ID ? hostsProject() : S.config.projects.find((p) => p.id === id));
+export const remoteById = (rid) => (S.remotes || []).find((r) => r.id === rid) || null;
+export const remoteProjects = () => (S.remotes || []).flatMap((r) => r.projects || []);
+export const allProjects = () => [...(S.config.projects || []), ...remoteProjects()];
+const isRemoteProject = (p) => !!(p && p._remoteId);
+const projectHost = (p) => {
+  if (!p || !p.hostId) return null;
+  const list = p._remoteId ? (remoteById(p._remoteId)?.hosts || []) : (S.config.hosts || []);
+  return list.find((x) => x.id === p.hostId) || null;
+};
+export const project = (id) => (id === HOSTS_PROJECT_ID ? hostsProject() : S.config.projects.find((p) => p.id === id) || remoteProjects().find((p) => p.id === id));
 export const projectSessions = (pid) => [...S.sessions.values()].filter((s) => s.projectId === pid);
 const mode = (p) => (p && p.layout && p.layout.mode) || 'tabs';
 // Project tool tabs (Files, Git, Docker, Monitor), shown before sessions when open. Each module has mount(ctx, el, projectId) and unmount().
@@ -82,7 +94,8 @@ function setGitSummary(pid, summary) {
 git.onSummary(setGitSummary);
 // In the background (the Git tab reports its own updates): one cached repository search per project and minute.
 async function pollGitSummaries() {
-  for (const p of S.config.projects) {
+  for (const p of allProjects()) {
+    if (p._remoteId && remoteById(p._remoteId)?.status !== 'connected') continue;
     if (!(p.git && p.git.enabled) || git.mountedProject() === p.id) continue;
     try { const r = await call('gitRepos', p.id, false); setGitSummary(p.id, git.summarizeRepos(r.repos)); } catch { gitState.delete(p.id); }
   }
@@ -345,6 +358,7 @@ const ICONS = {
   sortAZ: svgIcon('<path d="M3 8l4-4 4 4M7 4v16M14 7h6l-6 10h6"/>'),
   expandAll: svgIcon('<path d="M7 8l5-5 5 5M7 16l5 5 5-5"/>'),
   collapseAll: svgIcon('<path d="M7 4l5 5 5-5M7 20l5-5 5 5"/>'),
+  remotes: svgIcon('<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>'),
 };
 const icon = (name) => h('span', { class: 'ico', html: ICONS[name] });
 
@@ -431,15 +445,16 @@ function renderSidebar() {
     h('button', { class: 'icon', title: 'New project', onclick: () => pages.editProject(ctx, null) }, icon('plus')))));
 
   const tree = h('div', { class: 'tree' });
-  S.config.projects.forEach((p, idx) => {
+  const renderProjectNode = (p, shortcutIdx, remote = null) => {
     const list = projectSessions(p.id);
     const collapsed = S.collapsed.has(p.id);
     const selected = S.view === 'project' && S.projectId === p.id;
-    const host = p.hostId ? S.config.hosts.find((x) => x.id === p.hostId) : null;
+    const host = projectHost(p);
+    const shortcutHint = shortcutIdx >= 0 && shortcutIdx < 9 ? `  (Ctrl+${shortcutIdx + 1})` : '';
     const head = h('div', {
       class: 'proj-head',
-      ...dragProps({ type: 'project', id: p.id }),
-      title: `${p.type.toUpperCase()}${host ? ' · ' + host.name : p.host ? ' · ' + p.host : ''}${p.directory ? ' · ' + p.directory : ''}  (Ctrl+${idx + 1})`,
+      ...(remote ? {} : dragProps({ type: 'project', id: p.id })),
+      title: `${remote ? remote.name + ' · ' : ''}${(p.type || 'local').toUpperCase()}${host ? ' · ' + host.name : p.host ? ' · ' + p.host : ''}${p.directory ? ' · ' + p.directory : ''}${shortcutHint}`,
       onclick: () => { S.projectId = p.id; S.view = 'project'; render(); focusActive(); },
       oncontextmenu: (e) => { e.preventDefault(); projectMenu(e, p); },
     },
@@ -449,7 +464,11 @@ function renderSidebar() {
     h('span', { class: 'proj-actions' },
       h('button', { class: 'icon', title: 'New session (default)', onclick: (e) => { e.stopPropagation(); openSession(p.id); } }, '+'),
       h('button', { class: 'icon', title: 'Tile view', onclick: (e) => { e.stopPropagation(); S.projectId = p.id; S.view = 'project'; setMode(p, mode(p) === 'tiles' ? 'tabs' : 'tiles'); } }, '▦'),
-      h('button', { class: 'icon', title: 'Edit project', onclick: (e) => { e.stopPropagation(); pages.editProject(ctx, p); } }, '⚙')),
+      h('button', {
+        class: 'icon',
+        title: remote ? 'Remote project info' : 'Edit project',
+        onclick: (e) => { e.stopPropagation(); if (remote) remotes.editRemoteProject(ctx, p, remote); else pages.editProject(ctx, p); },
+      }, '⚙')),
     h('span', { class: 'caret', onclick: (e) => { e.stopPropagation(); collapsed ? S.collapsed.delete(p.id) : S.collapsed.add(p.id); renderSidebar(); } }, list.length || extrasOn(p).length ? (collapsed ? '▸' : '▾') : ''));
     const hasChildren = !!(list.length || extrasOn(p).length);
     const isCollapsed = collapsed || !hasChildren;
@@ -485,10 +504,95 @@ function renderSidebar() {
         !s.shared ? h('span', { class: 'badge', title: 'Not shared with MCP' }, 'private') : null));
       }
     }
-    tree.appendChild(node);
+    return node;
+  };
+
+  let shortcutCounter = 0;
+  S.config.projects.forEach((p) => {
+    tree.appendChild(renderProjectNode(p, shortcutCounter++, null));
   });
-  if (!S.config.projects.length) {
+  if (!S.config.projects.length && !(S.remotes || []).length) {
     tree.appendChild(h('div', { style: { padding: '12px', color: 'var(--fg3)' } }, 'No projects yet. Create one with the + above.'));
+  }
+
+  // Collapsible Remote TermClaw sections below local projects.
+  const remoteDotClass = (r) => {
+    if (!r.enabled || r.status === 'disconnected') return 'disconnected';
+    if (r.status === 'connected') return 'waiting';
+    if (r.status === 'error') return 'error';
+    return 'starting';
+  };
+  const remoteMenu = (e, r) => {
+    contextMenu(e.clientX, e.clientY, [
+      { label: 'Select projects…', action: () => remotes.pickRemoteProjects(ctx, r) },
+      r.enabled && r.status !== 'disconnected'
+        ? { label: 'Disconnect', action: () => call('remoteDisconnect', r.id) }
+        : { label: 'Connect', action: () => call('remoteReconnect', r.id) },
+      { label: 'Reconnect', action: () => call('remoteReconnect', r.id) },
+      '-',
+      { label: 'Connection settings…', action: () => remotes.editRemote(ctx, r) },
+      { label: 'Remove…', action: async () => {
+        if (await confirmDialog('Remove remote TermClaw', `Disconnect and remove “${r.name}”? Nothing on the remote server will be deleted.`, 'Remove')) {
+          await call('remoteDelete', r.id);
+          toast(`Removed remote ${r.name}`);
+        }
+      } },
+    ]);
+  };
+  tree.appendChild(h('div', {
+    class: 'sb-section sb-remotes-header',
+    oncontextmenu: (e) => { e.preventDefault(); contextMenu(e.clientX, e.clientY, [{ label: 'Connect remote TermClaw…', action: () => remotes.editRemote(ctx, null) }]); },
+  },
+  h('span', { class: 'sb-section-title' }, icon('remotes'), 'Remotes'),
+  h('span', { class: 'sb-section-actions' },
+    h('button', { class: 'icon', title: 'Connect to remote TermClaw', onclick: () => remotes.editRemote(ctx, null) }, icon('plus')))));
+
+  for (const r of S.remotes || []) {
+    const rCollapsed = S.collapsedRemotes.has(r.id);
+    const shown = r.projects || [];
+    const avail = (r.availableProjects || []).length;
+    const countLabel = r.status === 'connected' ? (avail > shown.length ? `${shown.length}/${avail}` : String(shown.length)) : '';
+    const rHead = h('div', {
+      class: 'remote-head',
+      title: `${r.name} · ${r.url} — ${r.status}${r.error ? ': ' + r.error : ''}${r.version ? ' · v' + r.version : ''}`,
+      onclick: () => { rCollapsed ? S.collapsedRemotes.delete(r.id) : S.collapsedRemotes.add(r.id); renderSidebar(); },
+      oncontextmenu: (e) => { e.preventDefault(); remoteMenu(e, r); },
+    },
+    h('span', { class: 'dot ' + remoteDotClass(r) }),
+    h('span', { class: 'remote-name' }, r.name),
+    countLabel ? h('span', { class: 'remote-count' }, countLabel) : null,
+    h('span', { class: 'proj-actions' },
+      h('button', { class: 'icon', title: 'Choose projects to show', onclick: (e) => { e.stopPropagation(); remotes.pickRemoteProjects(ctx, r); } }, '☑'),
+      h('button', { class: 'icon', title: 'Remote settings', onclick: (e) => { e.stopPropagation(); remotes.editRemote(ctx, r); } }, '⚙')),
+    h('span', { class: 'caret' }, rCollapsed ? '▸' : '▾'));
+
+    const group = h('div', { class: 'remote-group' + (rCollapsed ? ' collapsed' : '') }, rHead);
+    if (!rCollapsed) {
+      const body = h('div', { class: 'remote-group-body' });
+      if (!r.enabled || r.status === 'disconnected') {
+        body.appendChild(h('div', { class: 'remote-banner muted' },
+          h('span', null, 'Disconnected'),
+          h('button', { onclick: () => call('remoteReconnect', r.id) }, 'Connect')));
+      } else if (r.status === 'error') {
+        body.appendChild(h('div', { class: 'remote-banner err', title: r.error || 'Connection error' },
+          h('span', { class: 'remote-err-text' }, r.error || 'Connection failed'),
+          h('button', { onclick: () => call('remoteReconnect', r.id) }, 'Retry')));
+      } else if (r.status === 'connecting' || r.status === 'reconnecting') {
+        body.appendChild(h('div', { class: 'remote-banner muted' },
+          h('span', null, r.status === 'reconnecting' ? 'Reconnecting…' : 'Connecting…')));
+      }
+      if (shown.length) {
+        for (const p of shown) {
+          body.appendChild(renderProjectNode(p, shortcutCounter++, r));
+        }
+      } else if (r.status === 'connected') {
+        body.appendChild(h('div', { class: 'remote-banner muted' },
+          h('span', null, avail ? 'No projects selected' : 'No exposed projects'),
+          avail ? h('button', { onclick: () => remotes.pickRemoteProjects(ctx, r) }, 'Select…') : null));
+      }
+      group.appendChild(body);
+    }
+    tree.appendChild(group);
   }
   sb.appendChild(tree);
 
@@ -559,7 +663,7 @@ function dragProps(item) {
 function canUseTmux(p) {
   if (!p || p.id === HOSTS_PROJECT_ID) return false;
   if (p.type === 'ssh' && p.remoteOs === 'windows') return false;
-  if (p.type === 'local' && S.platform === 'win32') return false;
+  if (p.type === 'local' && (p._remotePlatform || S.platform) === 'win32') return false;
   return true;
 }
 
@@ -702,6 +806,7 @@ async function showTmuxSessions(ref) {
 }
 
 function projectMenu(e, p) {
+  const remote = isRemoteProject(p) ? remoteById(p._remoteId) : null;
   contextMenu(e.clientX, e.clientY, [
     { label: 'New session', action: () => openSession(p.id) },
     { label: 'New agent session (OpenCode server)', action: () => openSession(p.id, { kind: 'agent', name: 'agent', command: '' }) },
@@ -714,13 +819,23 @@ function projectMenu(e, p) {
     ...extrasAvailable(p).map((x) => ({ label: openToolKeys(p).includes(x.key) ? `✓ ${x.label}` : x.label, action: () => showExtra(p.id, x.key) })),
     '-',
     { label: 'Tile view', action: () => { S.projectId = p.id; S.view = 'project'; setMode(p, 'tiles'); } },
-    { label: 'Edit…', action: () => pages.editProject(ctx, p) },
-    { label: 'Move up', action: () => call('moveProject', p.id, -1) },
-    { label: 'Move down', action: () => call('moveProject', p.id, 1) },
-    '-',
-    { label: 'Delete…', action: async () => {
-      if (await confirmDialog('Delete project', `Delete project “${p.name}”? Running sessions will be closed.`, 'Delete')) call('deleteProject', p.id);
-    } },
+    ...(remote ? [
+      { label: p._remoteAllowEdit ? 'Edit on remote…' : 'Remote project info…', action: () => remotes.editRemoteProject(ctx, p, remote) },
+      '-',
+      { label: 'Hide from sidebar', action: async () => {
+        const next = (remote.selectedProjects || []).filter((id) => id !== p._remoteRawId);
+        await call('remoteSetProjects', remote.id, next);
+        toast(`Hidden “${p.name}” from sidebar`);
+      } },
+    ] : [
+      { label: 'Edit…', action: () => pages.editProject(ctx, p) },
+      { label: 'Move up', action: () => call('moveProject', p.id, -1) },
+      { label: 'Move down', action: () => call('moveProject', p.id, 1) },
+      '-',
+      { label: 'Delete…', action: async () => {
+        if (await confirmDialog('Delete project', `Delete project “${p.name}”? Running sessions will be closed.`, 'Delete')) call('deleteProject', p.id);
+      } },
+    ]),
   ]);
 }
 
@@ -767,19 +882,20 @@ function menuShells() {
 // ▾ next to +: the default session, the project's local shell, the local shells chosen for the menu, and the agents.
 async function newSessionMenu(e, p) {
   const r = e.currentTarget.getBoundingClientRect();
-  if (!S.localShells) S.localShells = await call('localShells').catch(() => []);
+  const remote = isRemoteProject(p) ? remoteById(p._remoteId) : null;
+  if (!remote && !S.localShells) S.localShells = await call('localShells').catch(() => []);
   const ls = p.localShell || {};
-  const label = (id) => (S.localShells.find((x) => x.id === id) || { label: id }).label;
-  const allHosts = S.config.hosts || [];
+  const label = (id) => (S.localShells?.find((x) => x.id === id) || { label: id }).label;
+  const allHosts = remote ? (remote.hosts || []) : (S.config.hosts || []);
   const moreHosts = (p.hosts || []).map((id) => allHosts.find((x) => x.id === id)).filter((x) => x && !(p.type === 'ssh' && x.id === p.hostId));
   contextMenu(r.left, r.bottom + 2, [
-    { label: `Default session (${p.type === 'local' ? 'local' : p.type.toUpperCase()}${p.directory ? ' · ' + p.directory : ''})`, action: () => openSession(p.id) },
+    { label: `Default session (${p.type === 'local' ? (remote ? 'remote local' : 'local') : p.type.toUpperCase()}${p.directory ? ' · ' + p.directory : ''})`, action: () => openSession(p.id) },
     ...(canUseTmux(p) ? [{ label: 'Active tmux sessions…', action: () => showTmuxSessions({ projectId: p.id }) }] : []),
-    ...(ls.shell ? [{ label: `Local: ${label(ls.shell)}${ls.directory ? ' · ' + ls.directory : ''}`, action: () => openSession(p.id, { shell: { id: ls.shell, dir: ls.directory || '' } }) }] : []),
+    ...(!remote && ls.shell ? [{ label: `Local: ${label(ls.shell)}${ls.directory ? ' · ' + ls.directory : ''}`, action: () => openSession(p.id, { shell: { id: ls.shell, dir: ls.directory || '' } }) }] : []),
     // Further dev hosts of the project: a terminal over ssh on that host.
     ...(moreHosts.length ? ['-', ...moreHosts.map((x) => ({ label: `SSH: ${x.name} (${x.user ? x.user + '@' : ''}${x.hostname})`, action: () => openSession(p.id, { hostId: x.id }) }))] : []),
     ...(moreHosts.length > 1 ? [{ label: `SSH: all ${moreHosts.length} hosts`, action: async () => { for (const x of moreHosts) await openSession(p.id, { hostId: x.id }); } }] : []),
-    ...(allHosts.length ? [
+    ...(!remote && allHosts.length ? [
       ...(moreHosts.length ? [] : ['-']),
       {
         label: 'SSH host',
@@ -789,15 +905,16 @@ async function newSessionMenu(e, p) {
         })),
       },
     ] : []),
-    '-',
-    ...menuShells().map((x) => ({ label: x.label, action: () => openSession(p.id, { shell: { id: x.id } }) })),
+    ...(!remote && menuShells().length ? ['-', ...menuShells().map((x) => ({ label: x.label, action: () => openSession(p.id, { shell: { id: x.id } }) }))] : []),
     '-',
     { label: 'OpenCode (server API)', action: () => openSession(p.id, { kind: 'agent', name: 'agent', command: '' }) },
     { label: 'OpenCode via ACP', action: () => openSession(p.id, { kind: 'acp', acpAgent: 'opencode', name: 'opencode', command: '' }) },
     { label: 'GitHub Copilot via ACP', action: () => openSession(p.id, { kind: 'acp', acpAgent: 'copilot', name: 'copilot', command: '' }) },
     ...(p.acpCommands && p.acpCommands.custom ? [{ label: `Other ACP agent: ${p.acpCommands.custom}`, action: () => openSession(p.id, { kind: 'acp', acpAgent: 'custom', name: 'acp-agent', command: '' }) }] : []),
     '-',
-    { label: 'Configure shells, hosts and agents…', action: () => pages.editProject(ctx, p) },
+    remote
+      ? { label: p._remoteAllowEdit ? 'Edit remote project…' : 'Remote project info…', action: () => remotes.editRemoteProject(ctx, p, remote) }
+      : { label: 'Configure shells, hosts and agents…', action: () => pages.editProject(ctx, p) },
   ]);
 }
 
@@ -854,7 +971,7 @@ function renderMainView() {
 }
 
 function forwardInfo(p) {
-  const f = S.forwards[p.id];
+  const f = p._remoteId ? remoteById(p._remoteId)?.forwards?.[p.id] : S.forwards[p.id];
   if (!(p.forwards || []).length) return null;
   const list = p.forwards.map((x) => `${x.local}→${x.remote}`).join(', ');
   if (!f) return h('span', { class: 'muted', title: 'Active while a session is running' }, '⇄ ' + list);
@@ -864,20 +981,22 @@ function forwardInfo(p) {
 
 function renderProject(main) {
   let p = project(S.projectId);
-  if (!p && S.config.projects.length) { p = S.config.projects[0]; S.projectId = p.id; }
+  if (!p && allProjects().length) { p = allProjects()[0]; S.projectId = p.id; }
   if (!p && projectSessions(HOSTS_PROJECT_ID).length) { p = hostsProject(); S.projectId = HOSTS_PROJECT_ID; }
   if (!p) {
     main.appendChild(h('div', { class: 'content' }, h('div', { class: 'empty' },
       h('div', { style: { fontSize: '18px', color: 'var(--fg2)' } }, 'TermClaw'),
-      h('div', null, 'Create a project or open a terminal to one of your hosts.'),
+      h('div', null, 'Create a project, open a host terminal, or connect to a remote TermClaw.'),
       h('div', { class: 'row' },
         h('button', { class: 'primary', onclick: () => pages.editProject(ctx, null) }, '+ Create project'),
+        h('button', { onclick: () => remotes.editRemote(ctx, null) }, '+ Connect remote'),
         h('button', { onclick: (e) => hostConnectMenu(e) }, '+ Open terminal')))));
     return;
   }
   const isHosts = p.id === HOSTS_PROJECT_ID;
+  const remote = isRemoteProject(p) ? remoteById(p._remoteId) : null;
   const list = projectSessions(p.id);
-  const host = p.hostId ? S.config.hosts.find((x) => x.id === p.hostId) : null;
+  const host = projectHost(p);
   const m = mode(p);
   const openTools = extrasOn(p);
   const availTools = isHosts ? [] : extrasAvailable(p);
@@ -917,6 +1036,7 @@ function renderProject(main) {
         h('button', { class: 'icon', title: 'New session or agent', onclick: (e) => newSessionMenu(e, p) }, '▾'),
       ],
     h('div', { class: 'spacer' }),
+    remote ? h('span', { class: 'remote-pill', title: `Remote TermClaw: ${remote.name} (${remote.url})`, onclick: () => remotes.editRemoteProject(ctx, p, remote) }, remote.name) : null,
     isHosts ? null : forwardInfo(p),
     availTools.length ? h('div', { class: 'tool-strip' }, availTools.map((x) => {
       const isOpen = openTools.includes(x);
@@ -946,9 +1066,9 @@ function renderProject(main) {
     }, 'Files') : null,
     h('button', { class: m === 'tabs' ? 'active' : '', onclick: () => setMode(p, 'tabs') }, 'Tabs'),
     h('button', { class: m === 'tiles' ? 'active' : '', onclick: () => setMode(p, 'tiles'), title: 'Tile view (Ctrl+Shift+G)' }, 'Tiles'),
-    isHosts ? null : h('button', { title: 'Install coding agents, deploy MCP servers and skills', onclick: (e) => agents.agentsMenu(ctx, e, p, activeSessionId(p.id)) }, 'Agents ▾'),
+    isHosts || remote ? null : h('button', { title: 'Install coding agents, deploy MCP servers and skills', onclick: (e) => agents.agentsMenu(ctx, e, p, activeSessionId(p.id)) }, 'Agents ▾'),
     (p.terminals || []).length || list.length || canUseTmux(p) ? h('button', { class: 'icon', title: 'More actions', onclick: (e) => projectActionsMenu(e, p) }, '⋯') : null,
-    isHosts ? null : h('button', { class: 'icon', title: 'Edit project', onclick: () => pages.editProject(ctx, p) }, '⚙')));
+    isHosts ? null : h('button', { class: 'icon', title: remote ? 'Remote project info' : 'Edit project', onclick: () => (remote ? remotes.editRemoteProject(ctx, p, remote) : pages.editProject(ctx, p)) }, '⚙')));
 
   // The bar is rebuilt on every render and its scrollbar is hidden: keep the active tab in view.
   main.querySelector('.proj-bar .tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -1059,7 +1179,7 @@ function renderTiles(main, p, list) {
 
 // Overview of all running sessions, grouped per project. Scaling uses smaller xterm font sizes, not CSS zoom.
 function renderOverview(main) {
-  const groups = [hostsProject(), ...S.config.projects].map((p) => ({ p, list: projectSessions(p.id) })).filter((g) => g.list.length);
+  const groups = [hostsProject(), ...allProjects()].map((p) => ({ p, list: projectSessions(p.id) })).filter((g) => g.list.length);
   const total = groups.reduce((a, g) => a + g.list.length, 0);
   main.appendChild(h('div', { class: 'main-head' },
     h('span', { class: 'title' }, 'Overview'),
@@ -1096,7 +1216,7 @@ function renderOverview(main) {
     const grid = h('div', { class: 'ov-grid', style: { gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`, gridTemplateRows: `repeat(${rows}, ${groupRowH}px)` } });
     const group = h('div', { class: 'ov-group', style: { flex: `${cols} 1 ${cols * cellW - 20}px` } },
       h('div', { class: 'ov-head', onclick: () => { S.projectId = p.id; S.view = 'project'; setMode(p, 'tiles'); } },
-        dot(projectStatus(p.id), { 'data-pdot': p.id }), p.name, h('span', { class: 'muted', style: { fontWeight: 400 } }, `(${list.length})`)),
+        dot(projectStatus(p.id), { 'data-pdot': p.id }), p._remoteName ? `${p._remoteName} / ${p.name}` : p.name, h('span', { class: 'muted', style: { fontWeight: 400 } }, `(${list.length})`)),
       grid);
     wrap.appendChild(group);
     for (const s of list) {
@@ -1175,7 +1295,7 @@ function handleShortcut(e) {
     return true;
   }
   if (!e.shiftKey && !e.altKey && /^Digit[1-9]$/.test(e.code)) {
-    const pr = S.config.projects[Number(e.code.slice(5)) - 1];
+    const pr = allProjects()[Number(e.code.slice(5)) - 1];
     if (pr) { S.projectId = pr.id; S.view = 'project'; render(); focusActive(); }
     return true;
   }
@@ -1207,9 +1327,37 @@ document.addEventListener('keydown', (e) => {
 })();
 
 // ---------- events from main ----------
+function hydrateSession(info) {
+  if (!info || !info.id) return;
+  if (info.kind === 'terminal') {
+    call('serialize', info.id).then((data) => { if (data && S.sessions.has(info.id)) termFor(info.id).write(data); }).catch(() => {});
+  } else {
+    call('agentMessages', info.id).then((m) => { if (S.sessions.has(info.id)) { S.agentMessages.set(info.id, m || []); renderChatLog(ctx, info.id); } }).catch(() => {});
+  }
+}
 const on = window.termclaw.on;
 on('session:data', ({ id, data }) => { termFor(id).write(data); });
-on('session:opened', (info) => { S.sessions.set(info.id, info); renderSoon(); });
+on('session:opened', (info) => {
+  const isNew = !S.sessions.has(info.id);
+  S.sessions.set(info.id, info);
+  if (info._hydrate && isNew) hydrateSession(info);
+  renderSoon();
+});
+on('remotes:changed', (list) => {
+  S.remotes = list || [];
+  // Restore saved local layout active tab/tool for newly connected remote projects.
+  for (const p of remoteProjects()) {
+    if (S.active[p.id]) continue;
+    const name = p.layout && p.layout.active;
+    if (name && name.startsWith('tool:')) {
+      const key = name.slice(5);
+      if (openToolKeys(p).includes(key)) { S.active[p.id] = key; continue; }
+    }
+    const s = name && [...S.sessions.values()].find((x) => x.projectId === p.id && x.name === name);
+    if (s) S.active[p.id] = s.id;
+  }
+  renderSoon();
+});
 on('sessions:reordered', ({ projectId, ids }) => {
   // Rebuild the local session order: the project's sessions in the new order, others unchanged.
   const all = [...S.sessions.values()];
@@ -1274,10 +1422,12 @@ on('web:status', (st) => { S.web = st; renderSidebar(); if (S.view === 'settings
 on('oauth:request', (r) => pages.oauthApproval(ctx, r));
 on('oauth:decided', ({ id }) => pages.oauthDecided(ctx, id));
 on('config:changed', (cfg) => {
+  const sharesChanged = JSON.stringify(cfg.remoteShares || []) !== JSON.stringify(S.config.remoteShares || []);
   const structural = JSON.stringify(cfg.projects.map((p) => [p.id, p.name, p.type, p.commands, p.forwards, p.layout, p.terminals, p.hostId, p.directory, p.docker, p.monitor, p.git])) + JSON.stringify(cfg.hosts) + JSON.stringify(cfg.hostLayout) + String(!!(cfg.settings && cfg.settings.sortProjectsByName)) !==
     JSON.stringify(S.config.projects.map((p) => [p.id, p.name, p.type, p.commands, p.forwards, p.layout, p.terminals, p.hostId, p.directory, p.docker, p.monitor, p.git])) + JSON.stringify(S.config.hosts) + JSON.stringify(S.config.hostLayout) + String(!!(S.config.settings && S.config.settings.sortProjectsByName));
   S.config = cfg;
-  if (structural && !['settings', 'orch', 'sched', 'mcp'].includes(S.view)) renderSoon();
+  if (sharesChanged && S.view === 'settings') renderSoon();
+  else if (structural && !['settings', 'orch', 'sched', 'mcp'].includes(S.view)) renderSoon();
 });
 on('orch:list', (list) => { S.orchestrators = list; pages.onOrchestratorsChanged(ctx); renderSidebar(); });
 on('orch:messages', ({ id, messages }) => { S.orchMessages.set(id, messages); S.orchLive.delete(id); pages.onOrchMessages(ctx, id); });
@@ -1301,6 +1451,7 @@ export const ctx = { S, call, render, renderSoon, showView, showExtra, showFiles
   setInterval(pollGitSummaries, 60000);
   S.hosts = st.hosts;
   S.forwards = st.forwards;
+  S.remotes = st.remotes || [];
   S.mcp = st.mcp;
   S.web = st.web || {};
   S.tokens = st.tokens;
@@ -1324,7 +1475,7 @@ export const ctx = { S, call, render, renderSoon, showView, showExtra, showFiles
     }
   }
   // Restore the active session or open tool tab per project (and standalone host sessions) from the saved layout.
-  for (const p of [hostsProject(), ...S.config.projects]) {
+  for (const p of [hostsProject(), ...allProjects()]) {
     const name = p.layout && p.layout.active;
     if (name && name.startsWith('tool:')) {
       const key = name.slice(5);
@@ -1333,7 +1484,7 @@ export const ctx = { S, call, render, renderSoon, showView, showExtra, showFiles
     const s = name && [...S.sessions.values()].find((x) => x.projectId === p.id && x.name === name);
     if (s) S.active[p.id] = s.id;
   }
-  S.projectId = (S.config.projects[0] || {}).id || (projectSessions(HOSTS_PROJECT_ID).length ? HOSTS_PROJECT_ID : null);
+  S.projectId = (allProjects()[0] || {}).id || (projectSessions(HOSTS_PROJECT_ID).length ? HOSTS_PROJECT_ID : null);
   render();
   window.__termclaw = { S, ctx, terms }; // for tests and debugging
 })();

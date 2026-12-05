@@ -80,3 +80,40 @@ test('hosts menu local shells: zsh on macOS, PowerShell / cmd / WSL on Windows, 
     { id: '/bin/zsh', label: 'zsh', menu: false },
   ]), [{ id: '/bin/bash', label: 'bash', menuLabel: 'Local terminal (bash)' }]);
 });
+
+test('remote connect URL parser extracts base URL, token, and hostname', async () => {
+  const { parseConnectInput } = await import('../src/renderer/remotes.js');
+  assert.deepStrictEqual(parseConnectInput('http://100.64.0.5:47901/?token=tcr_abc123'), {
+    url: 'http://100.64.0.5:47901',
+    token: 'tcr_abc123',
+    host: '100.64.0.5',
+  });
+  assert.deepStrictEqual(parseConnectInput('https://dev.example.com/termclaw/'), {
+    url: 'https://dev.example.com/termclaw',
+    token: '',
+    host: 'dev.example.com',
+  });
+  assert.deepStrictEqual(parseConnectInput(''), { url: '', token: '', host: '' });
+});
+
+test('markdown table helpers parse empty cells, Windows paths, escaped pipes, code pipes, and alignments', () => {
+  const { splitTableRow, isTableSep, tableAligns } = require('../src/renderer/file-viewer.js');
+  assert.deepStrictEqual(
+    splitTableRow('| | **OA** `oa-nuc3` (192.168.1.7) | **V8** `v8-srv1` (192.168.1.118) |'),
+    ['', '**OA** `oa-nuc3` (192.168.1.7)', '**V8** `v8-srv1` (192.168.1.118)'],
+  );
+  assert.deepStrictEqual(
+    splitTableRow('| Config file | `C:\\WinCC_OA_Proj\\Test321\\config\\ucp.json` | `...\\dist\\ucp.json` |'),
+    ['Config file', '`C:\\WinCC_OA_Proj\\Test321\\config\\ucp.json`', '`...\\dist\\ucp.json`'],
+  );
+  assert.deepStrictEqual(
+    splitTableRow('| Expr | `a | b` | foo \\| bar |'),
+    ['Expr', '`a | b`', 'foo | bar'],
+  );
+  assert.strictEqual(isTableSep('|---|---|---|'), true);
+  assert.strictEqual(isTableSep('|:---|---:|:---:|'), true);
+  assert.strictEqual(isTableSep('|-|-|'), true);
+  assert.strictEqual(isTableSep('---'), false);
+  assert.strictEqual(isTableSep('| not | a sep |'), false);
+  assert.deepStrictEqual(tableAligns('|:---|---:|:---:|'), ['left', 'right', 'center']);
+});

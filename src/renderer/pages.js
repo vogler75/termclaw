@@ -3,6 +3,7 @@ import { h, clear, toast, modal, field, confirmDialog, contextMenu, fmtTime, tim
 import { renderMessages, fillStatus } from './chat.js';
 import { projectSetupSection } from './agents.js';
 import { SCHEMES } from './schemes.js';
+import { renderRemoteSharesSection, editShareModal } from './remotes.js';
 
 // Editable list of rows (terminals, saved commands, port forwards).
 function rowsEditor(items, cols) {
@@ -616,10 +617,13 @@ function endpointsCard(ctx, localUrl) {
 function editEndpoint(ctx, ep, localUrl, list, saveList) {
   const { S } = ctx;
   const projects = S.config.projects || [];
-  const running = [...S.sessions.values()];
+  const localIds = new Set(projects.map((p) => p.id));
+  const running = [...S.sessions.values()].filter((s) => localIds.has(s.projectId));
   const slugInp = h('input', { value: ep ? ep.path : '', placeholder: 'e.g. orchestrator or myxyz' });
+  const initialProj = ep ? ep.projectId : (running[0]?.projectId || projects[0]?.id || '');
   const projSel = h('select', null,
-    projects.map((p) => h('option', { value: p.id, selected: ep ? ep.projectId === p.id : false }, p.name)));
+    h('option', { value: '', selected: !initialProj }, 'Choose a project…'),
+    projects.map((p) => h('option', { value: p.id, selected: initialProj === p.id }, p.name)));
   const sessInp = h('input', { value: ep ? ep.session : '', placeholder: 'Session name, e.g. agent or shell-1' });
   const tagSender = h('input', { type: 'checkbox', checked: ep ? ep.tagSender !== false : true });
   const preview = h('div', { class: 'muted mono' });
@@ -630,34 +634,66 @@ function editEndpoint(ctx, ep, localUrl, list, saveList) {
   slugInp.addEventListener('input', syncPreview);
   syncPreview();
 
-  const pickRunning = running.length
-    ? h('select', {
-        onchange: (e) => {
-          const s = running.find((x) => x.id === e.target.value);
-          if (!s) return;
-          projSel.value = s.projectId;
-          sessInp.value = s.name;
-        },
-      },
-      h('option', { value: '' }, 'Pick a running session…'),
-      running.map((s) => {
-        const p = ctx.project(s.projectId);
-        return h('option', { value: s.id, selected: ep && ep.projectId === s.projectId && ep.session === s.name }, `${p ? p.name : s.projectId} / ${s.name} (${s.kind})`);
-      }))
-    : null;
+  const pickRunning = h('select', {
+    onchange: (e) => {
+      const s = running.find((x) => x.id === e.target.value);
+      if (s) sessInp.value = s.name;
+    },
+  });
 
-  if (!ep && running.length && !sessInp.value) {
-    projSel.value = running[0].projectId;
-    sessInp.value = running[0].name;
-  }
+  const syncRunning = ({ autoPick = false } = {}) => {
+    const pid = projSel.value;
+    const forProj = pid ? running.filter((s) => s.projectId === pid) : [];
+    clear(pickRunning);
+    if (!pid) {
+      pickRunning.disabled = true;
+      pickRunning.appendChild(h('option', { value: '' }, 'Choose a project first…'));
+      return;
+    }
+    if (!forProj.length) {
+      pickRunning.disabled = true;
+      pickRunning.appendChild(h('option', { value: '' }, 'No running sessions in this project'));
+      return;
+    }
+    pickRunning.disabled = false;
+    pickRunning.appendChild(h('option', { value: '' }, 'Pick a running session…'));
+    let matchedId = '';
+    for (const s of forProj) {
+      const isMatch = sessInp.value.trim() === s.name;
+      if (isMatch && !matchedId) matchedId = s.id;
+      pickRunning.appendChild(h('option', { value: s.id, selected: isMatch }, `${s.name} (${s.kind})`));
+    }
+    if (!matchedId && autoPick) {
+      pickRunning.value = forProj[0].id;
+      sessInp.value = forProj[0].name;
+    } else {
+      pickRunning.value = matchedId;
+    }
+  };
+
+  projSel.addEventListener('change', () => {
+    const pid = projSel.value;
+    const forProj = pid ? running.filter((s) => s.projectId === pid) : [];
+    if (!forProj.some((s) => s.name === sessInp.value.trim())) {
+      sessInp.value = forProj.length ? forProj[0].name : '';
+    }
+    syncRunning();
+  });
+  sessInp.addEventListener('input', () => {
+    const pid = projSel.value;
+    const match = running.find((s) => s.projectId === pid && s.name === sessInp.value.trim());
+    pickRunning.value = match ? match.id : '';
+  });
+
+  syncRunning({ autoPick: !ep && !sessInp.value });
 
   modal({
     title: ep ? `Edit endpoint /mcp/${ep.path}` : 'New session endpoint',
     width: '540px',
     body: h('div', { class: 'form' },
       field('Sub-path', slugInp, preview),
-      pickRunning ? field('Running session', pickRunning, 'Choose an open ACP or terminal session, or enter project and name below') : null,
       field('Project', projSel),
+      field('Running session', pickRunning, 'Choose an open ACP or terminal session in this project, or enter a session name below'),
       field('Session name', sessInp),
       h('div', { class: 'full' }, h('label', { class: 'row', style: { color: 'var(--fg)' } }, tagSender, 'Prefix incoming messages with [from: <sender>] (from X-TermClaw-Sender header, fallback token name)'))),
     okText: ep ? 'Save' : 'Add',
@@ -878,6 +914,7 @@ export function openWebDialog(ctx) {
   // Turning on Web UI defaults background mode on if it was off, so closing the window keeps it running.
   wEnabled.addEventListener('change', () => { if (wEnabled.checked && !wBg.checked) wBg.checked = true; });
 
+  const sharesCount = (S.config.remoteShares || []).length;
   const statusLine = h('div', { class: 'row', style: { marginBottom: '10px', flexWrap: 'wrap' } },
     wst.running
       ? h('span', { class: 'tag ok' }, `Running on ${wst.bind}:${wst.port}`)
@@ -885,7 +922,11 @@ export function openWebDialog(ctx) {
         ? h('span', { class: 'tag bad', title: wst.error }, `Error: ${wst.error}`)
         : h('span', { class: 'tag' }, 'Stopped'),
     wst.running ? h('button', { onclick: () => { navigator.clipboard?.writeText(wst.loginUrl); toast('Sign-in URL copied'); } }, 'Copy URL') : null,
-    wst.running ? h('button', { onclick: () => call('openExternal', wst.loginUrl) }, 'Open in browser') : null);
+    wst.running ? h('button', { onclick: () => call('openExternal', wst.loginUrl) }, 'Open in browser') : null,
+    h('button', {
+      title: 'Create a project-scoped share token for another TermClaw',
+      onclick: () => editShareModal(ctx, null),
+    }, sharesCount ? `Share projects… (${sharesCount})` : 'Share projects…'));
 
   modal({
     title: 'Web interface & background mode',
@@ -1012,7 +1053,8 @@ export function renderSettings(ctx, main) {
             S.web = await call('webStatus');
             await reloadConfig(ctx);
             toast('Web UI settings saved');
-          } }, 'Save Web UI settings'))));
+          } }, 'Save Web UI settings'))),
+        renderRemoteSharesSection(ctx));
     })(),
     h('div', { class: 'card' },
       h('h2', null, 'Configuration'),

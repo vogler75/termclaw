@@ -5335,6 +5335,7 @@ dependencies = [
  "termclaw-mcp",
  "termclaw-monitor",
  "termclaw-opencode",
+ "termclaw-remotes",
  "termclaw-schedules",
 ]
 
@@ -5361,6 +5362,21 @@ dependencies = [
  "serde_json",
  "tempfile",
  "termclaw-core",
+ "tokio",
+]
+
+[[package]]
+name = "termclaw-remotes"
+version = "0.6.2"
+dependencies = [
+ "base64 0.22.1",
+ "futures",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "termclaw-core",
+ "termclaw-files",
  "tokio",
 ]
 

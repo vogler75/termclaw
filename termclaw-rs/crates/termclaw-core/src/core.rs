@@ -46,6 +46,7 @@ impl CliOptions {
 
 type Hook = Arc<dyn Fn(&Arc<Core>, &Value) + Send + Sync>;
 type StatePart = Arc<dyn Fn(&Arc<Core>) -> Value + Send + Sync>;
+type StateMerger = Arc<dyn Fn(&Arc<Core>, &mut Map<String, Value>) + Send + Sync>;
 
 pub struct Core {
     pub data_dir: PathBuf,
@@ -62,9 +63,11 @@ pub struct Core {
     /// The session the user is looking at (`setActive`).
     pub active_session: Mutex<Option<String>>,
     pub(crate) api: RwLock<Registry>,
+    pub(crate) api_interceptor: RwLock<Option<crate::api::ApiInterceptor>>,
     ext: Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
     hooks: RwLock<HashMap<String, Vec<Hook>>>,
     state_parts: RwLock<Vec<(String, StatePart)>>,
+    state_mergers: RwLock<Vec<StateMerger>>,
 }
 
 /// A module of the app (git, docker, sessions, ...): registers API methods, hooks and state parts.
@@ -98,9 +101,11 @@ impl Core {
             notification_log: Mutex::new(vec![]),
             active_session: Mutex::new(None),
             api: RwLock::new(Registry::default()),
+            api_interceptor: RwLock::new(None),
             ext: Mutex::new(HashMap::new()),
             hooks: RwLock::new(HashMap::new()),
             state_parts: RwLock::new(vec![]),
+            state_mergers: RwLock::new(vec![]),
         });
         {
             let weak = Arc::downgrade(&core);
@@ -149,6 +154,39 @@ impl Core {
     /// A key of `getState`, filled by a module (sessions, hosts, mcp, ...).
     pub fn state_part(&self, key: &str, f: impl Fn(&Arc<Core>) -> Value + Send + Sync + 'static) {
         self.state_parts.write().unwrap().push((key.into(), Arc::new(f)));
+    }
+
+    /// Post-processor that can merge additional entries into `getState` (e.g. remote sessions & forwards).
+    pub fn state_merger(&self, f: impl Fn(&Arc<Core>, &mut Map<String, Value>) + Send + Sync + 'static) {
+        self.state_mergers.write().unwrap().push(Arc::new(f));
+    }
+
+    /// Registers a dispatcher interceptor called before local API handlers (used for remote TermClaw proxying).
+    pub fn set_api_interceptor(&self, f: crate::api::ApiInterceptor) {
+        *self.api_interceptor.write().unwrap() = Some(f);
+    }
+
+    /// Decrypts the stored access token for a remote TermClaw connection (`remote:<id>`).
+    pub fn remote_token(&self, remote_id: &str) -> String {
+        if remote_id.is_empty() {
+            return String::new();
+        }
+        let blob = self.store().get_credential(&format!("remote:{remote_id}"));
+        if blob.is_empty() {
+            return String::new();
+        }
+        util::s(&self.secrets.decrypt(&blob), "token").to_string()
+    }
+
+    /// Encrypts and stores (or removes when empty) the access token for a remote TermClaw connection.
+    pub fn set_remote_token(&self, remote_id: &str, token: &str) {
+        let key = format!("remote:{remote_id}");
+        let blob = if token.is_empty() {
+            String::new()
+        } else {
+            self.secrets.encrypt(&json!({ "token": token }))
+        };
+        self.store().set_credential(&key, &blob);
     }
 
     pub fn send(&self, channel: &str, payload: Value) {
@@ -241,10 +279,15 @@ impl Core {
             ("orchestrators", json!([])),
             ("templates", json!([])),
             ("schedules", json!([])),
+            ("remotes", json!([])),
         ] {
             if out.get(k).is_none_or(Value::is_null) {
                 out.insert(k.into(), d);
             }
+        }
+        let mergers = self.state_mergers.read().unwrap().clone();
+        for m in mergers {
+            m(self, &mut out);
         }
         out.insert("platform".into(), json!(platform_name()));
         out.insert("version".into(), json!(self.version));
@@ -285,11 +328,22 @@ pub fn stdio_bridge_path() -> String {
 pub fn public_config(data: &Value, secrets: &Secrets) -> Value {
     let mut out = Map::new();
     for (k, v) in data.as_object().into_iter().flatten() {
-        if ["tokens", "oauthClients", "oauthGrants", "mcpLibrary", "credentials", "webToken"].contains(&k.as_str()) {
+        if ["tokens", "oauthClients", "oauthGrants", "mcpLibrary", "credentials", "webToken", "remoteShares"].contains(&k.as_str()) {
             continue;
         }
         out.insert(k.clone(), v.clone());
     }
+    let shares: Vec<Value> = util::get(data, "remoteShares")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|sh| {
+            let mut m = sh.as_object().cloned().unwrap_or_default();
+            m.remove("hash");
+            Value::Object(m)
+        })
+        .collect();
+    out.insert("remoteShares".into(), Value::Array(shares));
     let lib: Vec<Value> = util::get(data, "mcpLibrary")
         .as_array()
         .into_iter()
