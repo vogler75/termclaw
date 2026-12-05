@@ -329,19 +329,44 @@ function parseFrontmatter(text) {
   return rows.length ? { meta: rows, body: m[2] } : { meta: null, body: text };
 }
 
-function splitTableRow(line) {
-  let s = line.trim();
+export function splitTableRow(line) {
+  let s = String(line || '').trim();
   if (s.startsWith('|')) s = s.slice(1);
-  if (s.endsWith('|')) s = s.slice(0, -1);
-  return s.split('|').map((c) => c.trim());
+  if (s.endsWith('|') && !s.endsWith('\\|')) s = s.slice(0, -1);
+  const cells = [];
+  let cur = '';
+  let inCode = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\' && i + 1 < s.length && s[i + 1] === '|') {
+      cur += '|';
+      i++;
+      continue;
+    }
+    if (ch === '`') {
+      inCode = !inCode;
+      cur += ch;
+      continue;
+    }
+    if (ch === '|' && !inCode) {
+      cells.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
 }
 
-function isTableSep(line) {
-  const cells = splitTableRow(line);
-  return cells.length > 0 && cells.every((c) => /^:?-{3,}:?$/.test(c));
+export function isTableSep(line) {
+  const raw = String(line || '').trim();
+  if (!raw || !raw.includes('|') || !raw.includes('-')) return false;
+  const cells = splitTableRow(raw);
+  return cells.length > 0 && cells.every((c) => /^:?-{1,}:?$/.test(c));
 }
 
-function tableAligns(line) {
+export function tableAligns(line) {
   return splitTableRow(line).map((c) => (c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : 'left'));
 }
 

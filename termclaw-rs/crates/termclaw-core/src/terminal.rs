@@ -89,6 +89,11 @@ impl Terminal {
         self.parser.screen().alternate_screen()
     }
 
+    /// Current 0-based cursor position `(row, col)`.
+    pub fn cursor_position(&self) -> (u16, u16) {
+        self.parser.screen().cursor_position()
+    }
+
     /// Scrollback rows (oldest first) as plain text, at most `max` rows.
     fn scrollback_rows(&mut self, max: usize) -> Vec<String> {
         let screen = self.parser.screen_mut();

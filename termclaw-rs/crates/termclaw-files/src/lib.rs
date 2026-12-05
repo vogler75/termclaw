@@ -157,4 +157,73 @@ pub fn register(_core: &Arc<Core>, reg: &mut Registry) {
         c.audit("app", "files.download", format!("{}: {} → {}", util::js_string(get(&p, "name")), paths.join(", "), dir));
         Ok(out)
     });
+    // Single-file base64 transfer for remote TermClaw proxying (up to 7 MiB raw per file).
+    reg.r#async("filesPutBase64", |c, a| async move {
+        use base64::Engine;
+        let r = a.str(0);
+        let dir = a.value(1);
+        let name = a.str(2);
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+            return Err("Invalid file name".into());
+        }
+        let b64 = a.str(3);
+        let bytes = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()).map_err(|e| format!("Invalid base64: {e}"))?;
+        let stage = c.platform.temp_dir().join(format!("termclaw-xfer-{}", util::uid()));
+        std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+        let file = stage.join(&name);
+        let write_res = std::fs::write(&file, &bytes);
+        let res = match write_res {
+            Ok(()) => project_files(&c, &r)?.upload(vec![file.to_string_lossy().into_owned()], dir, None).await,
+            Err(e) => Err(e.to_string()),
+        };
+        let _ = std::fs::remove_dir_all(&stage);
+        res
+    });
+    reg.r#async("filesGetBase64", |c, a| async move {
+        use base64::Engine;
+        const MAX_XFER: u64 = 7 * 1024 * 1024;
+        let r = a.str(0);
+        let path = a.str(1);
+        if path.is_empty() {
+            return Err("File path required".into());
+        }
+        let stage = c.platform.temp_dir().join(format!("termclaw-xfer-{}", util::uid()));
+        std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+        let dl = project_files(&c, &r)?
+            .download(vec![json!({"path": path, "type": "file"})], stage.to_string_lossy().into_owned(), None)
+            .await;
+        let out = match dl {
+            Ok(_) => {
+                let mut found = None;
+                if let Ok(entries) = std::fs::read_dir(&stage) {
+                    for e in entries.flatten() {
+                        if e.path().is_file() {
+                            found = Some(e.path());
+                            break;
+                        }
+                    }
+                }
+                match found {
+                    Some(f) => {
+                        let meta = std::fs::metadata(&f).map_err(|e| e.to_string())?;
+                        if meta.len() > MAX_XFER {
+                            Err(format!("File too large for remote download ({} bytes, limit {} bytes)", meta.len(), MAX_XFER))
+                        } else {
+                            let bytes = std::fs::read(&f).map_err(|e| e.to_string())?;
+                            let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            Ok(json!({
+                                "name": name,
+                                "size": bytes.len(),
+                                "base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                            }))
+                        }
+                    }
+                    None => Err("Downloaded file not found".into()),
+                }
+            }
+            Err(e) => Err(e),
+        };
+        let _ = std::fs::remove_dir_all(&stage);
+        out
+    });
 }

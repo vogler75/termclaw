@@ -33,6 +33,27 @@ pub const ACP_AGENTS: &[AcpAgent] = &[
     AcpAgent { id: "custom", name: "Other ACP agent", bin: "", args: &[], login: None },
 ];
 
+/// Project-local MCP config file that Copilot ACP loads automatically via
+/// `--additional-mcp-config` when present in the project's working directory.
+const COPILOT_PROJECT_MCP_FILES: &[&str] = &[".mcp.json"];
+
+fn copilot_local_mcp_args(cwd: &std::path::Path) -> Vec<String> {
+    let mut extra = vec![];
+    for rel in COPILOT_PROJECT_MCP_FILES {
+        if cwd.join(rel).is_file() {
+            extra.push("--additional-mcp-config".into());
+            extra.push(format!("@{rel}"));
+        }
+    }
+    extra
+}
+
+fn copilot_remote_exec_line(base_args: &[String]) -> String {
+    let quoted = base_args.iter().map(|a| shq(a)).collect::<Vec<_>>().join(" ");
+    let files = COPILOT_PROJECT_MCP_FILES.iter().map(|f| shq(f)).collect::<Vec<_>>().join(" ");
+    format!("set -- {quoted}; for f in {files}; do [ -f \"$f\" ] && set -- \"$@\" --additional-mcp-config \"@$f\"; done; exec \"$BIN\" \"$@\"")
+}
+
 fn builtins() -> Value {
     json!([
         { "name": "model", "description": "Choose the model for this session" },
@@ -424,14 +445,18 @@ impl AcpSession {
                 bin = resolve_local_bin(&bin, &path_env);
                 Some(path_env)
             };
+            let mut launch_args = def.args.clone();
+            if self.acp_agent == "copilot" && !def.custom {
+                launch_args.extend(copilot_local_mcp_args(&cwd));
+            }
             // Bare command names on Windows may be .cmd/.ps1 shims: start them through the shell.
             let via_shell = IS_WIN && !bin.to_lowercase().ends_with(".exe");
             let mut spec = if via_shell {
                 let mut args = vec!["/d".to_string(), "/s".into(), "/c".into(), bin];
-                args.extend(def.args.iter().cloned());
+                args.extend(launch_args);
                 Spec::new("cmd.exe", args)
             } else {
-                Spec::new(bin, def.args.clone())
+                Spec::new(bin, launch_args)
             };
             #[cfg(not(windows))]
             if let Some(p) = unix_path.filter(|p| !p.is_empty()) {
@@ -444,12 +469,17 @@ impl AcpSession {
         // Remote: resolve the binary with the user's PATH, refuse Windows binaries in WSL, then exec it.
         let t = termclaw_coding_agents::Target::new(&project, host.as_ref());
         let d = connect::posix_dir(&dir);
+        let exec_line = if self.acp_agent == "copilot" && !def.custom {
+            copilot_remote_exec_line(&def.args)
+        } else {
+            format!("exec \"$BIN\" {}", def.args.iter().map(|a| shq(a)).collect::<Vec<_>>().join(" "))
+        };
         let script = [
             t.preamble(),
             if d.is_empty() { ":".into() } else { format!("cd {d} 2>/dev/null") },
             format!("BIN=$(command -v {} 2>/dev/null)", shq(&cmd)),
             "case \"$BIN\" in '') echo \"@@ACP_ERR notfound\" >&2; exit 127 ;; /mnt/[a-z]/*) echo \"@@ACP_ERR windows $BIN\" >&2; exit 127 ;; esac".into(),
-            format!("exec \"$BIN\" {}", def.args.iter().map(|a| shq(a)).collect::<Vec<_>>().join(" ")),
+            exec_line,
         ]
         .join("\n");
         if ptype == "wsl" {
@@ -1754,5 +1784,18 @@ mod tests {
         assert_eq!(current(&mut msgs, "assistant"), 0);
         assert_eq!(current(&mut msgs, "user"), 1);
         assert_eq!(msgs[0]["done"], json!(true));
+    }
+
+    #[test]
+    fn copilot_project_mcp_config_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(copilot_local_mcp_args(dir.path()).is_empty());
+
+        std::fs::write(dir.path().join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+        assert_eq!(copilot_local_mcp_args(dir.path()), vec!["--additional-mcp-config", "@.mcp.json"]);
+
+        let remote = copilot_remote_exec_line(&["--acp".into()]);
+        assert!(remote.contains("--additional-mcp-config \"@$f\""));
+        assert!(remote.contains(".mcp.json"));
     }
 }

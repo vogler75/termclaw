@@ -11,6 +11,8 @@ use std::sync::Arc;
 
 pub type ApiResult = Result<Value, String>;
 type Handler = Arc<dyn Fn(Arc<Core>, Args) -> BoxFuture<'static, ApiResult> + Send + Sync>;
+/// Optional pre-dispatch interceptor (returns `Some(fut)` when handled, e.g. proxied to a remote TermClaw).
+pub type ApiInterceptor = Arc<dyn Fn(Arc<Core>, String, Vec<Value>) -> Option<BoxFuture<'static, ApiResult>> + Send + Sync>;
 
 /// Positional arguments of an API call (missing ones read as `undefined` → Null).
 #[derive(Clone, Debug, Default)]
@@ -110,11 +112,61 @@ impl Registry {
 
 /// Calls an API method by name (`Unknown API method X` for names nobody registered).
 pub async fn dispatch(core: &Arc<Core>, method: &str, args: Vec<Value>) -> ApiResult {
+    let intercept = core.api_interceptor.read().unwrap().clone();
+    if let Some(intercept) = intercept {
+        if let Some(fut) = intercept(core.clone(), method.to_string(), args.clone()) {
+            return fut.await;
+        }
+    }
     let h = core.api.read().unwrap().methods.get(method).cloned();
     match h {
         Some(h) => h(core.clone(), Args(args)).await,
         None => Err(format!("Unknown API method {method}")),
     }
+}
+
+/// SHA-256 hex digest of a remote share token.
+pub fn hash_share_token(secret: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(secret.as_bytes()))
+}
+
+/// Builds this instance's local-only catalog for remote TermClaw peers (never re-exports federated remotes).
+pub fn local_remote_catalog(core: &Arc<Core>) -> Value {
+    let (projects, hosts) = {
+        let st = core.store();
+        (st.projects().clone(), st.hosts().clone())
+    };
+    let sessions: Vec<Value> = crate::sessions::manager(core)
+        .list(None)
+        .into_iter()
+        .filter(|s| s.base().project_id != HOSTS_PROJECT_ID)
+        .map(|s| s.info())
+        .collect();
+    let st = core.get_state();
+    // Filter forwards to only local project IDs.
+    let local_pids: std::collections::HashSet<&str> = projects.iter().filter_map(|p| p["id"].as_str()).collect();
+    let forwards = st
+        .get("forwards")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter(|(k, _)| local_pids.contains(k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<serde_json::Map<String, Value>>()
+        })
+        .map(Value::Object)
+        .unwrap_or_else(|| json!({}));
+    json!({
+        "version": core.version,
+        "platform": crate::core::platform_name(),
+        "projects": projects,
+        "hosts": hosts,
+        "sessions": sessions,
+        "forwards": forwards,
+        "scoped": false,
+        "allowEditProject": true,
+    })
 }
 
 /// Names of all registered methods.
@@ -138,6 +190,83 @@ pub fn register_base(core: &Arc<Core>, r: &mut Registry) {
     crate::sessions::register(core, r);
     r.sync("getState", |c, _| Ok(c.get_state()));
     r.sync("methods", |c, _| Ok(json!(methods(c))));
+    r.sync("remoteCatalog", |c, _| Ok(local_remote_catalog(c)));
+
+    // Server-side scoped remote shares (allow another TermClaw to connect with access to specific projects only)
+    r.sync("remoteShareList", |c, _| {
+        let shares: Vec<Value> = c
+            .store()
+            .remote_shares()
+            .iter()
+            .map(|sh| {
+                let mut m = sh.as_object().cloned().unwrap_or_default();
+                m.remove("hash");
+                Value::Object(m)
+            })
+            .collect();
+        Ok(Value::Array(shares))
+    });
+    r.sync("remoteShareCreate", |c, a| {
+        let opts = a.obj(0);
+        let name = util::s(&opts, "name").trim().to_string();
+        let name = if name.is_empty() { "Remote share".to_string() } else { name };
+        let secret = format!("tcr_{}", util::random_hex(24));
+        let prefix = secret.chars().take(12).collect::<String>();
+        let hash = hash_share_token(&secret);
+        let all_projects = util::truthy(util::get(&opts, "allProjects"));
+        let allow_edit = util::truthy(util::get(&opts, "allowEditProject"));
+        let project_ids = util::get(&opts, "projectIds").clone();
+        let saved = c.store().save_remote_share(&json!({
+            "name": name,
+            "hash": hash,
+            "prefix": prefix,
+            "projectIds": project_ids,
+            "allProjects": all_projects,
+            "allowEditProject": allow_edit,
+            "createdAt": util::now_ms(),
+        }));
+        c.audit("app", "remote-share.create", format!("{name} ({prefix}…)"));
+        let mut out = saved.as_object().cloned().unwrap_or_default();
+        out.remove("hash");
+        out.insert("token".into(), json!(secret));
+        let url = util::s(&c.web_status_info(), "url").to_string();
+        if !url.is_empty() {
+            out.insert("connectUrl".into(), json!(format!("{url}/?token={secret}")));
+        }
+        Ok(Value::Object(out))
+    });
+    r.sync("remoteShareUpdate", |c, a| {
+        let id = a.str(0);
+        let patch = a.obj(1);
+        let existing = c.store().get_remote_share(&id).cloned().ok_or_else(|| format!("Unknown share {id}"))?;
+        let mut merged = existing.as_object().cloned().unwrap_or_default();
+        if let Some(n) = patch.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            merged.insert("name".into(), json!(n));
+        }
+        if let Some(pids) = patch.get("projectIds") {
+            merged.insert("projectIds".into(), pids.clone());
+        }
+        if let Some(all) = patch.get("allProjects") {
+            merged.insert("allProjects".into(), json!(util::truthy(all)));
+        }
+        if let Some(ed) = patch.get("allowEditProject") {
+            merged.insert("allowEditProject".into(), json!(util::truthy(ed)));
+        }
+        let saved = c.store().save_remote_share(&Value::Object(merged));
+        c.audit("app", "remote-share.update", util::s(&saved, "name").to_string());
+        let mut out = saved.as_object().cloned().unwrap_or_default();
+        out.remove("hash");
+        Ok(Value::Object(out))
+    });
+    r.sync("remoteShareDelete", |c, a| {
+        let id = a.str(0);
+        let name = c.store().get_remote_share(&id).map(|s| util::s(s, "name").to_string()).unwrap_or_default();
+        c.store().delete_remote_share(&id);
+        if !name.is_empty() {
+            c.audit("app", "remote-share.delete", name);
+        }
+        ok()
+    });
 
     // projects
     r.sync("saveProject", |c, a| {

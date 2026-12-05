@@ -1,5 +1,6 @@
 // Structured chat view for OpenCode Server API and ACP agent sessions (also reused by Orchestrators).
 import { h, clear, toast, modal } from './ui.js';
+import { splitTableRow, isTableSep, tableAligns } from './file-viewer.js';
 
 const ACTIVE_TOOL = new Set(['running', 'pending', 'in_progress', 'streaming']);
 const TOOL_ICON = { completed: '✓', error: '✗', failed: '✗', running: '◌', pending: '◌', in_progress: '◌', streaming: '◌' };
@@ -262,11 +263,11 @@ function toolLine(t, key, open, compact) {
   return det;
 }
 
-// Small Markdown renderer for agent answers (code blocks with copy, inline code, bold, italic, links, quotes, headings, lists).
+// Small Markdown renderer for agent answers (code blocks with copy, tables, inline code, bold, italic, strikethrough, links, quotes, headings, lists).
 // Builds DOM nodes, never HTML strings, so agent output cannot inject markup.
 function markdown(text) {
   const root = h('div', { class: 'md' });
-  const lines = String(text).split('\n');
+  const lines = String(text).replace(/\r\n?/g, '\n').split('\n');
   let i = 0;
   let listEl = null;
   const closeList = () => { listEl = null; };
@@ -297,6 +298,31 @@ function markdown(text) {
       continue;
     }
     const line = raw.replace(/\s+$/, '');
+    // GFM pipe table (header row followed by separator row like |---|---|)
+    if (line.includes('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      closeList();
+      const headers = splitTableRow(line);
+      const aligns = tableAligns(lines[i + 1]);
+      const cols = Math.max(headers.length, aligns.length);
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length) {
+        const rowLine = lines[i].replace(/\s+$/, '');
+        if (!rowLine.trim() || !rowLine.includes('|') || /^```/.test(rowLine.trimStart())) break;
+        bodyRows.push(splitTableRow(rowLine));
+        i++;
+      }
+      const thead = h('thead', null, h('tr', null, Array.from({ length: cols }, (_, ci) => {
+        const align = aligns[ci];
+        return h('th', align && align !== 'left' ? { style: { textAlign: align } } : null, inline(headers[ci] || ''));
+      })));
+      const tbody = h('tbody', null, bodyRows.map((r) => h('tr', null, Array.from({ length: cols }, (_, ci) => {
+        const align = aligns[ci];
+        return h('td', align && align !== 'left' ? { style: { textAlign: align } } : null, inline(r[ci] || ''));
+      }))));
+      root.appendChild(h('div', { class: 'md-table-wrap' }, h('table', { class: 'md-table' }, thead, tbody)));
+      continue;
+    }
     const head = /^(#{1,4})\s+(.*)$/.exec(line);
     const olItem = /^\s*(\d+)\.\s+(.*)$/.exec(line);
     const ulItem = !olItem ? /^\s*[-*]\s+(.*)$/.exec(line) : null;
@@ -334,7 +360,7 @@ function markdown(text) {
 
 function inline(text) {
   const out = [];
-  const re = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*|\[([^\]]+)\]\((https?:\/\/[^)\s]+)\))/g;
+  const re = /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*\n]+\*|\[([^\]]+)\]\((https?:\/\/[^)\s]+)\))/g;
   let last = 0;
   let m;
   while ((m = re.exec(text))) {
@@ -342,6 +368,7 @@ function inline(text) {
     const tok = m[0];
     if (tok.startsWith('`')) out.push(h('code', { class: 'md-inline' }, tok.slice(1, -1)));
     else if (tok.startsWith('**')) out.push(h('b', null, inline(tok.slice(2, -2))));
+    else if (tok.startsWith('~~')) out.push(h('del', null, inline(tok.slice(2, -2))));
     else if (tok.startsWith('*')) out.push(h('em', null, inline(tok.slice(1, -1))));
     else if (m[2] && m[3]) out.push(h('a', { href: m[3], target: '_blank', rel: 'noreferrer', class: 'md-link' }, m[2]));
     last = m.index + tok.length;
