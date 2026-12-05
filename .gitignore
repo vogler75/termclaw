@@ -14,6 +14,7 @@ release/
 test-e2e/shots/
 e2e-shots/
 *.log
+docs/video/
 
 # OS and editors
 .DS_Store
