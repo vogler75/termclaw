@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15]
+        os: [windows-latest, macos-15, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -21,6 +21,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: termclaw-rs
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev
       - run: npm ci
       - run: npm test
       # macOS: provide an SSH target (user-level sshd on 127.0.0.1 with key auth), tmux and OpenCode
@@ -64,6 +69,9 @@ jobs:
       - name: Package (macOS)
         if: runner.os == 'macOS'
         run: ./build-mac.sh
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: ./build-linux.sh
       - name: Start the release termclawd on the fresh runner (terminal + MCP + stdio bridge)
         shell: bash
         run: |
@@ -77,4 +85,5 @@ jobs:
             release/*.exe
             release/*.dmg
             release/*.zip
+            release/*.deb
             e2e-shots/

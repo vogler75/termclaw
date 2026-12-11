@@ -17,7 +17,8 @@
     "targets": [
       "app",
       "dmg",
-      "nsis"
+      "nsis",
+      "deb"
     ],
     "category": "DeveloperTool",
     "shortDescription": "Manage parallel AI agents across projects and terminals",
@@ -32,6 +33,13 @@
     "externalBin": [
       "binaries/termclaw-mcp-stdio"
     ],
+    "linux": {
+      "deb": {
+        "recommends": [
+          "tmux"
+        ]
+      }
+    },
     "macOS": {
       "signingIdentity": "-",
       "minimumSystemVersion": "11.0"
