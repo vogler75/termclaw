@@ -1152,7 +1152,8 @@ export function renderSettings(ctx, main) {
         ['Ctrl/⌘ + Shift + G', 'Toggle tile view'],
         ['Ctrl/⌘ + Shift + O', 'Overview'],
         ['Ctrl/⌘ + Shift + W', 'Close session'],
-        ['Ctrl/⌘ + Shift + C / V', 'Copy / paste in the terminal (also Ctrl + C with a selection, Ctrl + V, Ctrl + Insert / Shift + Insert, right click)'],
+        ['Ctrl + Shift + C / V', 'Terminal copy / paste (also Ctrl + Insert / Shift + Insert, Ctrl + V or right-click). On macOS use Cmd + C / V.'],
+        ['Ctrl + C', 'Interrupt the terminal program, even with text selected'],
       ].map(([k, d]) => h('tr', null, h('td', null, h('span', { class: 'kbd' }, k)), h('td', null, d))))));
   main.appendChild(h('div', { class: 'content' }, page));
 }

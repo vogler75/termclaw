@@ -53,10 +53,16 @@ pub fn build_menu(app: &AppHandle) -> tauri::Result<()> {
         .item(&MenuItemBuilder::with_id("import-config", "Import configuration…").build(app)?)
         .separator();
     let file = if is_mac { file.close_window() } else { file.item(&MenuItemBuilder::with_id("quit", "Quit").accelerator("CmdOrCtrl+Q").build(app)?) }.build()?;
-    // Paste is a custom item so the shortcut drives the bridge (which sees file lists and images);
-    // copy stays predefined so the webview's own copy fires.
+    // Paste is a custom item so the shortcut drives the bridge (which sees file lists and images).
+    // The predefined Copy accelerator would take Ctrl+C away from the PTY on Windows/Linux.
     let paste = MenuItemBuilder::with_id("paste", "Paste").accelerator("CmdOrCtrl+V").build(app)?;
-    let edit = SubmenuBuilder::new(app, "Edit").undo().redo().separator().cut().copy().item(&paste).select_all().build()?;
+    let edit = SubmenuBuilder::new(app, "Edit").undo().redo().separator().cut();
+    let edit = if is_mac {
+        edit.copy()
+    } else {
+        edit.item(&MenuItemBuilder::with_id("copy", "Copy").build(app)?)
+    };
+    let edit = edit.item(&paste).select_all().build()?;
     let view = SubmenuBuilder::new(app, "View")
         .item(&MenuItemBuilder::with_id("reload", "Reload").accelerator("CmdOrCtrl+R").build(app)?)
         .item(&MenuItemBuilder::with_id("devtools", "Toggle Developer Tools").accelerator(if is_mac { "Alt+Cmd+I" } else { "Ctrl+Shift+I" }).build(app)?)
@@ -95,6 +101,9 @@ pub fn on_menu(app: &AppHandle, core: &Arc<Core>, id: &str) {
     match id {
         "export-config" => call("exportConfig", vec![]),
         "import-config" => call("importConfig", vec![json!(false)]),
+        "copy" => {
+            let _ = app.emit("native-copy", ());
+        }
         "paste" => {
             let _ = app.emit("native-paste", ());
         }

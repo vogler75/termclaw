@@ -360,7 +360,7 @@ function markdown(text) {
 
 function inline(text) {
   const out = [];
-  const re = /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*\n]+\*|\[([^\]]+)\]\((https?:\/\/[^)\s]+)\))/g;
+  const re = /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*\n]+\*|\[([^\]]+)\]\((https?:\/\/(?:[^()\s]|\([^()\s]*\))+)\))/g;
   let last = 0;
   let m;
   while ((m = re.exec(text))) {
@@ -370,7 +370,13 @@ function inline(text) {
     else if (tok.startsWith('**')) out.push(h('b', null, inline(tok.slice(2, -2))));
     else if (tok.startsWith('~~')) out.push(h('del', null, inline(tok.slice(2, -2))));
     else if (tok.startsWith('*')) out.push(h('em', null, inline(tok.slice(1, -1))));
-    else if (m[2] && m[3]) out.push(h('a', { href: m[3], target: '_blank', rel: 'noreferrer', class: 'md-link' }, m[2]));
+    else if (m[2] && m[3]) {
+      const href = m[3];
+      out.push(h('a', {
+        href, target: '_blank', rel: 'noreferrer', class: 'md-link',
+        onclick: (e) => { e.preventDefault(); window.termclaw.call('openExternal', href); },
+      }, m[2]));
+    }
     last = m.index + tok.length;
   }
   if (last < text.length) out.push(text.slice(last));

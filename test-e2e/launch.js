@@ -158,4 +158,4 @@ async function launch({ config, env = {}, dataDir, bin } = {}) {
   return { page, context, browser, testApi, api, close, dir, port, base, mcpPort, errors, proc, bin, output: () => output, exited: () => exited, token: () => token };
 }
 
-module.exports = { launch, sleep, findBin, freePort, portOpen, ROOT };
+module.exports = { launch, openBrowser, sleep, findBin, freePort, portOpen, ROOT };

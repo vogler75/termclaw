@@ -63,7 +63,8 @@ The project editor sets the connection (local, SSH, WSL, or a developer host), s
 | Ctrl/⌘ + Shift + O | overview |
 | Ctrl/⌘ + Shift + W | close session |
 | Ctrl/⌘ + Plus / Minus / 0 | larger / smaller / reset font of the terminal (also Ctrl/⌘ + mouse wheel and the session context menu; kept per session) |
-| Ctrl/⌘ + Shift + C / V | copy / paste (on Windows and Linux also Ctrl + C with a selection, Ctrl + V, Ctrl + Insert / Shift + Insert; right click opens a menu with Copy, Paste, Select all) |
+| Ctrl + Shift + C / V | Copy / paste in terminals on Windows and Linux. Ctrl + Insert / Shift + Insert and Ctrl + V also work. On macOS use Cmd + C / V. Right-click for the menu. |
+| Ctrl + C | Send interrupt to the terminal, even with text selected. |
 
 ## Connections
 

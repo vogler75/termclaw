@@ -43,6 +43,7 @@
   }
 
   async function nativePaste() {
+    const target = document.activeElement || document.body;
     const clip = await core.invoke('read_clipboard');
     const dt = new DataTransfer();
     if (clip.text) dt.setData('text/plain', clip.text);
@@ -51,7 +52,7 @@
       const buf = await core.invoke('read_clipboard_image');
       dt.items.add(new File([buf], 'clipboard.png', { type: 'image/png' }));
     }
-    const target = document.activeElement || document.body;
+    if (target !== document.activeElement) return;
     let ev;
     try { ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }); } catch { ev = new Event('paste', { bubbles: true, cancelable: true }); }
     withData(ev, 'clipboardData', dt);
@@ -59,6 +60,7 @@
     const editable = target.isContentEditable || /^(INPUT|TEXTAREA)$/.test(target.tagName);
     if (unhandled && editable && clip.text) document.execCommand('insertText', false, clip.text);
   }
+  event.listen('native-copy', () => document.execCommand('copy'));
   event.listen('native-paste', () => nativePaste().catch((e) => console.error('paste', e)));
 
   // Native drag: Tauri reports paths + logical position; hit-test and replay the HTML5 sequence.

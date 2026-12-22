@@ -2,16 +2,25 @@
 // so the terminal, its scrollback and its connection stay alive while hidden.
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
-import { WebLinksAddon } from '@xterm/addon-web-links';
+import { clipboardShortcut, terminalLinks } from './terminal-input.js';
 import { ClipboardAddon } from '@xterm/addon-clipboard';
 import '@xterm/xterm/css/xterm.css';
 import { schemeById, READABLE_CONTRAST } from './schemes.js';
-import { contextMenu } from './ui.js';
+import { confirmDialog, contextMenu, toast } from './ui.js';
 import { stripGutter, pasteLines } from './seltext.js';
 
 // The clipboard is written in the main process: navigator.clipboard refuses while the window has no
 // focus, and a program in a background window may still copy (OSC 52).
-const copyText = (text) => window.termclaw.call('copy', text);
+const copyText = (text) => window.termclaw.call('copy', text).catch(() =>
+  toast('Could not copy to the clipboard.', { error: true }));
+
+function openLink(event, uri) {
+  const url = new URL(uri);
+  if (url.protocol === 'https:' || url.protocol === 'http:') {
+    window.termclaw.call('openExternal', url.href).catch(() =>
+      toast('Could not open the link.', { error: true }));
+  }
+}
 
 // Programs copy with OSC 52 (Copilot, Claude Code, tmux, vim, ... over SSH too). Reading the clipboard
 // that way is refused: a remote program must not see what the user copied elsewhere.
@@ -42,6 +51,7 @@ export class TermView {
   // copyOnSelect(): setting, read when a selection changes. confirmPaste(lines): asked before a paste of
   // several lines into a program that takes them line by line; resolves false to cancel.
   constructor(id, { fontSize = 13, zoom = 0, scheme = 'default', contrast = false, onZoom, onKey, onDropFiles, onPasteFiles, copyOnSelect, confirmPaste, isMac, optionIsMeta = false }) {
+    if (window.termclaw.isWeb) isMac = /Mac|iPhone|iPad/.test(navigator.platform);
     this.id = id;
     this.baseFontSize = fontSize;
     // Per-session font zoom in px on top of the size the current view asks for (single, tiles, overview).
@@ -77,13 +87,17 @@ export class TermView {
       scrollback: 10000,
       allowProposedApi: true,
       cursorBlink: true,
+      // OSC 8 labels can hide the actual destination.
+      linkHandler: { activate: async (event, uri) => {
+        if (await confirmDialog('Open link?', uri, 'Open')) openLink(event, uri);
+      } },
       // macOS: Option types characters (~ with Option+N, @, [ ] | on many layouts) like in Terminal.app, unless
       // the user chose Option as Meta (Settings). As Meta, Option+N sent ESC n to the shell before the ~ arrived.
       macOptionIsMeta: !!optionIsMeta,
     });
     this.fit = new FitAddon();
     this.term.loadAddon(this.fit);
-    this.term.loadAddon(new WebLinksAddon((e, uri) => window.termclaw.call('openExternal', uri)));
+    this.term.registerLinkProvider({ provideLinks: (y, done) => done(terminalLinks(this.term, y, openLink)) });
     this.term.loadAddon(new ClipboardAddon(undefined, COPY_ONLY));
     this.opened = false;
     this.setScheme(scheme, contrast);
@@ -92,21 +106,21 @@ export class TermView {
     this.term.onData((d) => window.termclaw.call('write', id, d));
     this.term.attachCustomKeyEventHandler((e) => {
       if (e.type !== 'keydown') return true;
-      const mod = isMac ? e.metaKey : e.ctrlKey;
-      // Copy: Ctrl/⌘+Shift+C, ⌘+C, Ctrl+Insert; Ctrl+C only with a selection (else it interrupts).
-      if ((mod && e.shiftKey && e.code === 'KeyC') || (isMac && e.metaKey && e.code === 'KeyC') || (!isMac && e.ctrlKey && !e.shiftKey && e.code === 'Insert')) {
+
+      const action = clipboardShortcut(e, isMac);
+      if (action === 'copy') {
         e.preventDefault();
         this.copySelection();
         return false;
       }
-      if (!isMac && e.ctrlKey && !e.shiftKey && !e.altKey && e.code === 'KeyC' && this.term.hasSelection()) {
-        e.preventDefault();
-        this.copySelection(true);
+      if (action === 'paste') {
+        // Plain Ctrl/Cmd+V already fires a browser paste or the desktop Edit menu.
+        if (e.shiftKey && !window.termclaw.isWeb) {
+          e.preventDefault();
+          this.pasteClipboard();
+        }
         return false;
       }
-      // Paste: Ctrl/⌘+V, Ctrl/⌘+Shift+V, Shift+Insert. The key is left to the browser, whose paste
-      // event (handled below) carries text, copied files and images alike.
-      if ((mod && !e.altKey && e.code === 'KeyV') || (!isMac && e.shiftKey && !e.ctrlKey && !e.altKey && e.code === 'Insert')) return false;
       // Shift+PageUp/Down on the alternate screen (tmux, full-screen TUIs) has no scrollback in xterm:
       // when the program tracks the mouse, send wheel events instead, so tmux scrolls its history.
       if (e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && (e.code === 'PageUp' || e.code === 'PageDown')
@@ -120,7 +134,14 @@ export class TermView {
       return true;
     });
 
-    // Every paste (shortcut, Edit menu, context menu) arrives here, before xterm's own handler.
+    this.el.addEventListener('copy', (e) => {
+      if (!this.term.hasSelection() || !e.clipboardData) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      e.clipboardData.setData('text/plain', stripGutter(this.term.getSelection()));
+    }, true);
+
+    // Capture browser and desktop paste events before xterm handles them.
     // Copied files win over the text that only names them; text wins over a picture of it (Excel, Word).
     this.confirmPaste = confirmPaste;
     this.el.addEventListener('paste', (e) => {
@@ -150,8 +171,7 @@ export class TermView {
       const back = (fn) => () => { fn(); this.focus(); };
       contextMenu(e.clientX, e.clientY, [
         this.term.hasSelection() ? { label: 'Copy', action: back(() => this.copySelection()) } : null,
-        // The main process pastes into the focused terminal, which fires the paste event above.
-        { label: 'Paste', action: () => { this.focus(); window.termclaw.call('paste'); } },
+        { label: 'Paste', action: () => this.pasteClipboard() },
         '-',
         { label: 'Select all', action: back(() => this.term.selectAll()) },
         { label: 'Clear scrollback', action: back(() => this.term.clear()) },
@@ -170,12 +190,21 @@ export class TermView {
   }
 
   // Selection to the clipboard; false without a selection.
-  copySelection(clear = false) {
+  copySelection() {
     const sel = stripGutter(this.term.getSelection());
     if (!sel) return false;
     copyText(sel);
-    if (clear) this.term.clearSelection();
     return true;
+  }
+
+  async pasteClipboard() {
+    this.focus();
+    try {
+      if (window.termclaw.isWeb) await this.pasteText(await navigator.clipboard.readText());
+      else await window.termclaw.call('paste');
+    } catch {
+      toast('Clipboard unavailable. Use the keyboard paste shortcut instead.', { error: true });
+    }
   }
 
   // Text into the program. xterm frames it as one block when the program asked for that (bracketed paste:

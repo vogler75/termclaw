@@ -59,6 +59,15 @@ pub const WEB_BRIDGE_JS: &str = r#"'use strict';
   window.termclaw = {
     isWeb: true,
     async call(method, ...args) {
+      // These actions belong to the browser running the UI, even on a remote server.
+      if (method === 'copy') return navigator.clipboard.writeText(args[0]);
+      if (method === 'openExternal') {
+        const url = new URL(args[0]);
+        if (url.protocol === 'https:' || url.protocol === 'http:') {
+          window.open(url.href, '_blank', 'noopener,noreferrer');
+        }
+        return;
+      }
       const r = await fetch('/api', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
