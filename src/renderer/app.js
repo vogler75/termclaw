@@ -11,6 +11,7 @@ import * as monitor from './monitor.js';
 import * as git from './git.js';
 import * as schedules from './schedules.js';
 import * as remotes from './remotes.js';
+import { sessionHostMenus } from './session-hosts.js';
 import { hostLocalShells } from './host-shells.js';
 
 const call = (m, ...a) => window.termclaw.call(m, ...a);
@@ -887,24 +888,13 @@ async function newSessionMenu(e, p) {
   const ls = p.localShell || {};
   const label = (id) => (S.localShells?.find((x) => x.id === id) || { label: id }).label;
   const allHosts = remote ? (remote.hosts || []) : (S.config.hosts || []);
-  const moreHosts = (p.hosts || []).map((id) => allHosts.find((x) => x.id === id)).filter((x) => x && !(p.type === 'ssh' && x.id === p.hostId));
+  const hostMenus = sessionHostMenus(p, allHosts, remote, openSession);
   contextMenu(r.left, r.bottom + 2, [
     { label: `Default session (${p.type === 'local' ? (remote ? 'remote local' : 'local') : p.type.toUpperCase()}${p.directory ? ' · ' + p.directory : ''})`, action: () => openSession(p.id) },
     ...(canUseTmux(p) ? [{ label: 'Active tmux sessions…', action: () => showTmuxSessions({ projectId: p.id }) }] : []),
     ...(!remote && ls.shell ? [{ label: `Local: ${label(ls.shell)}${ls.directory ? ' · ' + ls.directory : ''}`, action: () => openSession(p.id, { shell: { id: ls.shell, dir: ls.directory || '' } }) }] : []),
-    // Further dev hosts of the project: a terminal over ssh on that host.
-    ...(moreHosts.length ? ['-', ...moreHosts.map((x) => ({ label: `SSH: ${x.name} (${x.user ? x.user + '@' : ''}${x.hostname})`, action: () => openSession(p.id, { hostId: x.id }) }))] : []),
-    ...(moreHosts.length > 1 ? [{ label: `SSH: all ${moreHosts.length} hosts`, action: async () => { for (const x of moreHosts) await openSession(p.id, { hostId: x.id }); } }] : []),
-    ...(!remote && allHosts.length ? [
-      ...(moreHosts.length ? [] : ['-']),
-      {
-        label: 'SSH host',
-        children: allHosts.map((hx) => ({
-          label: `${hx.name} (${hx.user ? hx.user + '@' : ''}${hx.hostname})`,
-          action: () => openSession(p.id, { hostId: hx.id }),
-        })),
-      },
-    ] : []),
+    ...(p.terminals?.length ? [{ label: 'Start all terminals', action: () => startAll(p.id) }] : []),
+    ...(hostMenus.length ? ['-', ...hostMenus] : []),
     ...(!remote && menuShells().length ? ['-', ...menuShells().map((x) => ({ label: x.label, action: () => openSession(p.id, { shell: { id: x.id } }) }))] : []),
     '-',
     { label: 'OpenCode (server API)', action: () => openSession(p.id, { kind: 'agent', name: 'agent', command: '' }) },
@@ -1423,8 +1413,8 @@ on('oauth:request', (r) => pages.oauthApproval(ctx, r));
 on('oauth:decided', ({ id }) => pages.oauthDecided(ctx, id));
 on('config:changed', (cfg) => {
   const sharesChanged = JSON.stringify(cfg.remoteShares || []) !== JSON.stringify(S.config.remoteShares || []);
-  const structural = JSON.stringify(cfg.projects.map((p) => [p.id, p.name, p.type, p.commands, p.forwards, p.layout, p.terminals, p.hostId, p.directory, p.docker, p.monitor, p.git])) + JSON.stringify(cfg.hosts) + JSON.stringify(cfg.hostLayout) + String(!!(cfg.settings && cfg.settings.sortProjectsByName)) !==
-    JSON.stringify(S.config.projects.map((p) => [p.id, p.name, p.type, p.commands, p.forwards, p.layout, p.terminals, p.hostId, p.directory, p.docker, p.monitor, p.git])) + JSON.stringify(S.config.hosts) + JSON.stringify(S.config.hostLayout) + String(!!(S.config.settings && S.config.settings.sortProjectsByName));
+  const structural = JSON.stringify(cfg.projects.map((p) => [p.id, p.name, p.type, p.commands, p.forwards, p.layout, p.terminals, p.hostId, p.hosts, p.directory, p.docker, p.monitor, p.git])) + JSON.stringify(cfg.hosts) + JSON.stringify(cfg.hostLayout) + String(!!(cfg.settings && cfg.settings.sortProjectsByName)) !==
+    JSON.stringify(S.config.projects.map((p) => [p.id, p.name, p.type, p.commands, p.forwards, p.layout, p.terminals, p.hostId, p.hosts, p.directory, p.docker, p.monitor, p.git])) + JSON.stringify(S.config.hosts) + JSON.stringify(S.config.hostLayout) + String(!!(S.config.settings && S.config.settings.sortProjectsByName));
   S.config = cfg;
   if (sharesChanged && S.view === 'settings') renderSoon();
   else if (structural && !['settings', 'orch', 'sched', 'mcp'].includes(S.view)) renderSoon();

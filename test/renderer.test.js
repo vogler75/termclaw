@@ -3,6 +3,24 @@
 const test = require('node:test');
 const assert = require('node:assert');
 
+test('session menu separates selected and Start all hosts from the full SSH directory', async () => {
+  const { sessionHostMenus } = require('../src/renderer/session-hosts.js');
+  const hosts = ['a', 'b', 'c'].map((id) => ({ id, name: id, hostname: id + '.test' }));
+  const project = { id: 'p', hosts: ['b', 'missing'], terminals: [{ hostId: 'b' }, {}, { hostId: 'a' }] };
+  const opened = [];
+  const open = (id, opts) => opened.push([id, opts.hostId]);
+  const [selected, all] = sessionHostMenus(project, hosts, null, open);
+  assert.strictEqual(selected.label, 'Project hosts');
+  assert.deepStrictEqual(selected.children.map((x) => x.label || x), ['b (b.test)', 'a (a.test)', '-', 'Open all 2 hosts']);
+  assert.deepStrictEqual(all.children.map((x) => x.label), ['a (a.test)', 'b (b.test)', 'c (c.test)']);
+  await selected.children.at(-1).action();
+  assert.deepStrictEqual(opened, [['p', 'b'], ['p', 'a']]);
+  assert.deepStrictEqual(sessionHostMenus({}, hosts, null, open).map((x) => x.label), ['All SSH hosts']);
+  const remote = sessionHostMenus(project, [hosts[0]], {}, open);
+  assert.strictEqual(remote.length, 1);
+  assert.deepStrictEqual(remote[0].children.map((x) => x.label), ['a (a.test)']);
+});
+
 test('file viewer helpers: format detection, JSON validation, and syntax tokenization', () => {
   const { detectFormat, validateJson, tokenizeLine } = require('../src/renderer/file-viewer.js');
 

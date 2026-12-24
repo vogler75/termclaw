@@ -232,7 +232,7 @@ export async function editProject(ctx, p) {
     h('div', { class: 'full' },
       hostChecks.length ? h('div', { class: 'row', style: { flexWrap: 'wrap', gap: '4px 16px' } }, hostChecks.map((x) => x.el)) : h('div', { class: 'muted' }, 'No hosts in the host directory yet (Hosts page).'),
       h('div', { class: 'hint' }, 'Terminals over SSH on other machines next to the project’s own sessions, e.g. several Raspberry Pis in one project. They start in the host’s workspace folder with the host’s user and password; tmux and keep-alive follow the project. Docker, Monitor, Git and agent sessions stay on the project’s connection.')),
-    h('h3', { class: 'full' }, 'Terminals (“Start all”)'),
+    h('h3', { class: 'full' }, 'Project hosts'),
     h('div', { class: 'full' }, terms.el),
     h('h3', { class: 'full' }, 'Saved commands'),
     h('div', { class: 'full' }, cmds.el),
